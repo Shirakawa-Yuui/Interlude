@@ -270,6 +270,7 @@ class V12Tests(unittest.TestCase):
     def test_startup_refresh_preserves_reading_position(self):
         workspace = (ROOT / "frontend" / "src" / "views" / "WorkspaceView.vue").read_text(encoding="utf-8")
         reader = (ROOT / "frontend" / "src" / "components" / "workspace" / "ReaderPane.vue").read_text(encoding="utf-8")
+        self.assertIn("api.get<{ progress?: LastReadingPoint | null }>('/api/reading/latest')", workspace)
         self.assertIn("await reloadAll(undefined, true)", workspace)
         self.assertIn("progressByChapter.value = { ...progressByChapter.value, [sceneId]: lineUid }", workspace)
         self.assertIn("scrollToReadingAnchor(targetLine.line_uid)", reader)

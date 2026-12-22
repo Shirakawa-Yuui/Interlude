@@ -346,14 +346,19 @@ async function reloadAll(preferGameId?: string, forceChapterReload = false): Pro
     bootError.value = ''
   } catch (e) { bootError.value = errorMessage(e); v3Toast(bootError.value, 'error') }
 }
-async function resumeLastReading(): Promise<void> {
+type LastReadingPoint = { game_id?: string; scene_id?: string | null; line_uid?: string | null }
+async function resumeLastReading(last?: LastReadingPoint | null): Promise<void> {
   // 启动时只有“上次作品”记录；再向服务端取该作品最近一次阅读点，恢复到对应章节。
   const gid = selectedGameId.value
   if (!gid || selectedChapterId.value || activeSceneId.value) return
   try {
-    const res = await api.get<{ progress?: { scene_id?: string | null; line_uid?: string | null } | null }>(`/api/games/${gid}/progress`)
-    const sceneId = res.progress?.scene_id
-    const lineUid = res.progress?.line_uid
+    let progress: LastReadingPoint | null | undefined = last && last.game_id === gid ? last : null
+    if (!progress) {
+      const res = await api.get<{ progress?: { scene_id?: string | null; line_uid?: string | null } | null }>(`/api/games/${gid}/progress`)
+      progress = res.progress ? { game_id: gid, ...res.progress } : null
+    }
+    const sceneId = progress?.scene_id
+    const lineUid = progress?.line_uid
     if (!sceneId || !lineUid) return
     const chapters = chaptersByGame.value[gid] || []
     if (!chapters.some((ch) => ch.id === sceneId)) return
@@ -364,11 +369,16 @@ async function resumeLastReading(): Promise<void> {
     readerNonce.value++
   } catch { /* 没有进度或接口失败时保持作品总览 */ }
 }
-async function boot(preferred?: string) {
+async function boot() {
   booting.value = true; bootError.value = ''
   try {
-    await reloadAll(preferred)
-    await resumeLastReading()
+    let latest: LastReadingPoint | null = null
+    try {
+      const res = await api.get<{ progress?: LastReadingPoint | null }>('/api/reading/latest')
+      latest = res.progress || null
+    } catch { /* 没有阅读记录或旧后端：下面直接载入首个作品 */ }
+    await reloadAll(latest?.game_id)
+    await resumeLastReading(latest)
   }
   catch (e) { bootError.value = errorMessage(e) }
   finally { booting.value = false }
@@ -866,8 +876,7 @@ onMounted(async () => {
   window.addEventListener('dragend', resetSidebarFileDrag)
   void loadAppVersion()
   try {
-    const last = localStorage.getItem('mujian:v3:last-game') || undefined
-    await boot(last)
+    await boot()
     await loadCleaningPacks()
     // 没有作品时默认进入清洗；有作品（含历史阅览记录）则进入对白并选中恢复 / 首个作品。
     mode.value = games.value.length ? 'dialogue' : 'clean'

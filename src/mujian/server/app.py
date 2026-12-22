@@ -700,6 +700,40 @@ def create_app(
         }
         return {"progress": progress, "chapters": chapters}
 
+    @app.get("/api/reading/latest")
+    def get_latest_reading(store=Depends(get_store)):
+        """跨作品返回最近一次有效阅读点；桌面端不能用端口相关的 localStorage 存它。"""
+        rows = store.shared.execute(
+            "SELECT game_id, line_uid, updated_at FROM reading_progress ORDER BY updated_at DESC, game_id ASC"
+        ).fetchall()
+        for row in rows:
+            game_id = str(row["game_id"])
+            line_uid = str(row["line_uid"])
+            try:
+                wconn = store.for_game(game_id)
+                line = wconn.execute(
+                    "SELECT gidx, scene_id FROM lines WHERE line_uid=? AND game_id=?", (line_uid, game_id)
+                ).fetchone()
+            except Exception:
+                continue
+            if not line:
+                continue
+            total = int(wconn.execute(
+                "SELECT COUNT(*) FROM lines WHERE game_id=?", (game_id,)
+            ).fetchone()[0])
+            gidx = int(line["gidx"])
+            return {
+                "progress": {
+                    "game_id": game_id,
+                    "line_uid": line_uid,
+                    "updated_at": row["updated_at"],
+                    "gidx": gidx,
+                    "scene_id": line["scene_id"],
+                    "percent": round((gidx + 1) / max(1, total) * 100, 1),
+                }
+            }
+        return {"progress": None}
+
     @app.put("/api/games/{game_id}/progress")
     def put_progress(game_id: str, payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
         shared = store.shared

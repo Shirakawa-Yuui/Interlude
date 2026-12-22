@@ -159,6 +159,24 @@ class WorkStoreTests(unittest.TestCase):
     def tearDown(self):
         self._td.cleanup()
 
+    def test_latest_reading_progress_selects_newest_valid_work(self):
+        r = self.client.get("/api/reading/latest")
+        self.assertEqual(r.status_code, 200, r.text)
+        progress = r.json()["progress"]
+        self.assertEqual((progress["game_id"], progress["line_uid"], progress["scene_id"]), ("g1", "L2_aaaaaa", "s1"))
+
+        time.sleep(0.01)
+        r = self.client.put("/api/games/g2/progress", json={"line_uid": "L2_bbbbbb"})
+        self.assertEqual(r.status_code, 200, r.text)
+        progress = self.client.get("/api/reading/latest").json()["progress"]
+        self.assertEqual((progress["game_id"], progress["line_uid"], progress["scene_id"]), ("g2", "L2_bbbbbb", "t1"))
+
+        time.sleep(0.01)
+        r = self.client.put("/api/games/g1/progress", json={"line_uid": "L3_aaaaaa", "scene_id": "s2"})
+        self.assertEqual(r.status_code, 200, r.text)
+        progress = self.client.get("/api/reading/latest").json()["progress"]
+        self.assertEqual((progress["game_id"], progress["line_uid"], progress["scene_id"]), ("g1", "L3_aaaaaa", "s2"))
+
     def _snapshot(self, client: TestClient) -> dict:
         calls = {
             "health": ("get", "/api/health", None),
