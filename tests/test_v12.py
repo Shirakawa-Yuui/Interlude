@@ -1,0 +1,146 @@
+"""V1.0：命名 / 版本 / 便携目录迁移 / 增量发行包结构。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+import mujian
+from fastapi.testclient import TestClient
+from mujian.server.app import create_app
+
+
+class V12Tests(unittest.TestCase):
+    def test_single_release_version_and_naming(self):
+        info = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))
+        self.assertEqual(info["version"], "1.0.0")
+        self.assertEqual(info["name"], "幕间")
+        self.assertEqual(info["name_en"], "Interlude")
+        self.assertEqual(mujian.__version__, info["version"])
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('version = "1.0.0"', pyproject)
+        reader_pkg = json.loads((ROOT / "desktop" / "reader" / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(reader_pkg["version"], "1.0.0")
+        self.assertEqual(reader_pkg["productName"], "幕间")
+        self.assertNotIn("幕间阅读器", (ROOT / "desktop" / "reader" / "main.cjs").read_text(encoding="utf-8"))
+        self.assertNotIn("幕间 · 阅读器", (ROOT / "frontend" / "src" / "router.ts").read_text(encoding="utf-8"))
+        self.assertFalse((ROOT / "打开幕间.cmd").exists())
+        self.assertFalse((ROOT / "打开阅读器.cmd").exists())
+
+    def test_backend_health_reports_version(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            app = create_app(data_dir=Path(td) / "data", dist_dir=Path(td) / "empty", auto_import=False, web_dir=ROOT / "src" / "mujian" / "web_dist")
+            client = TestClient(app)
+            health = client.get("/api/health")
+            self.assertEqual(health.status_code, 200)
+            self.assertEqual(health.json()["version"], "1.0.0")
+
+    def test_brand_icon_has_expected_sizes(self):
+        from PIL import Image
+        assets = ROOT / "desktop" / "reader" / "assets"
+        with Image.open(assets / "icon-256.png") as source:
+            self.assertEqual(source.size, (256, 256))
+            self.assertEqual(source.mode, "RGBA")
+        with Image.open(assets / "icon.ico") as ico:
+            self.assertEqual(
+                set(ico.ico.sizes()),
+                {(16, 16), (20, 20), (24, 24), (32, 32), (40, 40), (48, 48), (64, 64), (72, 72), (96, 96), (128, 128), (256, 256)},
+            )
+        package = (ROOT / "desktop" / "reader" / "scripts" / "package.mjs").read_text(encoding="utf-8")
+        self.assertIn("icon: appIcon", package)
+        self.assertIn("executableName: `${appName}Core`", package)
+        self.assertIn("/target:winexe", package)
+        self.assertTrue((ROOT / "desktop" / "reader" / "launcher" / "InterludeLauncher.cs").is_file())
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 测试目录迁移")
+    def test_portable_data_directory_migration(self):
+        script = ROOT / "desktop" / "reader" / "dataMigration.cjs"
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            base = Path(td)
+            new_exe_dir = base / "Interlude-win32-x64"
+            old_data = base / "MujianReader-win32-x64" / "MujianReaderData"
+            (old_data / "electron").mkdir(parents=True)
+            (old_data / "electron" / "marker.txt").write_text("keep me", encoding="utf-8")
+            new_exe_dir.mkdir(parents=True)
+            code = (
+                "const { migratePortableData } = require(process.argv[1]);"
+                "const result = migratePortableData(process.argv[2]); console.log(JSON.stringify(result));"
+            )
+            proc = subprocess.run(
+                ["node", "-e", code, str(script), str(new_exe_dir)],
+                capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            result = json.loads(proc.stdout.strip())
+            self.assertTrue(result["migrated"])
+            target = new_exe_dir / "InterludeData"
+            self.assertEqual((target / "electron" / "marker.txt").read_text(encoding="utf-8"), "keep me")
+            self.assertFalse(old_data.exists())
+            # 第二次不会再次迁移或覆盖。
+            proc2 = subprocess.run(
+                ["node", "-e", code, str(script), str(new_exe_dir)],
+                capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            self.assertFalse(json.loads(proc2.stdout.strip())["migrated"])
+
+    def test_incremental_release_bundle_structure(self):
+        script = ROOT / "scripts" / "make_update_bundle.py"
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            base = Path(td)
+            project = base / "project"
+            project.mkdir()
+            shutil.copy2(ROOT / "version.json", project / "version.json")
+            app = base / "Interlude-win32-x64"
+            for rel, text in {
+                "Interlude.exe": "fake-launcher",
+                "resources/app/main.cjs": "console.log('shell')",
+                "resources/web/index.html": "<h1>幕间</h1>",
+                "resources/templates/cleaning-pack-base/README.md": "template",
+                "resources/backend/mujian-reader-server.exe": "fake-backend",
+            }.items():
+                p = app / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+            out = base / "releases"
+            subprocess.run([sys.executable, "-X", "utf8", str(script), "--app-dir", str(app), "--project-root", str(project), "--output-root", str(out)], check=True, capture_output=True)
+            channel = out / "stable"
+            version = channel / "1.0.0"
+            latest = json.loads((channel / "latest.json").read_text(encoding="utf-8"))
+            version_manifest = json.loads((version / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(latest, version_manifest)
+            self.assertEqual(latest["name"], "Interlude")
+            self.assertEqual(latest["version"], "1.0.0")
+            self.assertEqual(latest["channel"], "stable")
+            self.assertEqual(set(latest["components"]), {"shell", "web", "templates", "backend"})
+            self.assertEqual(latest["components"]["web"]["target"], "resources/web")
+            for name, meta in latest["components"].items():
+                archive = channel / meta["url"]
+                self.assertTrue(archive.is_file(), archive)
+                self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), meta["sha256"])
+                with zipfile.ZipFile(archive) as zf:
+                    self.assertTrue(any(n.startswith(meta["target"]) for n in zf.namelist()), name)
+            full = channel / latest["full"]["url"]
+            self.assertTrue(full.is_file())
+            with zipfile.ZipFile(full) as zf:
+                names = zf.namelist()
+                self.assertIn("Interlude-win32-x64/resources/web/index.html", names)
+                self.assertIn("Interlude-win32-x64/resources/components.json", names)
+                local = json.loads(zf.read("Interlude-win32-x64/resources/components.json"))
+                self.assertEqual(local["version"], "1.0.0")
+                self.assertEqual(set(local["components"]), {"shell", "web", "templates", "backend"})
+            self.assertEqual(hashlib.sha256(full.read_bytes()).hexdigest(), latest["full"]["sha256"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

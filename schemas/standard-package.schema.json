@@ -1,0 +1,394 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mujian.local/schemas/standard-package.schema.json",
+  "title": "幕间标准文本包（mujian.textpack / format_version 3）",
+  "description": "标准包的字段契约集合。目录不是一个 JSON 文档：manifest.json 用 #/$defs/manifest；characters.json 用 #/$defs/charactersFile；scenes.json 用 #/$defs/scenesFile；textpack.jsonl 的每一行分别用 #/$defs/line。跨文件引用、UID 唯一、行数一致等由阅读器的 package_validator.validate_package_dir 检查。根 oneOf 仅用于直接校验上述任一 JSON 值。",
+  "$comment": "v3 线格式沿用 scenes.json / scenes / scene_id 这些历史名称表示“内置章节”；阅读器 UI 的用户自定义场景（CustomScene）不在此标准包中。",
+  "oneOf": [
+    {"$ref": "#/$defs/manifest"},
+    {"$ref": "#/$defs/charactersFile"},
+    {"$ref": "#/$defs/scenesFile"},
+    {"$ref": "#/$defs/line"}
+  ],
+  "x-mujian-files": {
+    "manifest.json": "#/$defs/manifest",
+    "characters.json": "#/$defs/charactersFile",
+    "scenes.json": "#/$defs/scenesFile",
+    "textpack.jsonl": "#/$defs/line (one JSON value per non-blank line)"
+  },
+  "$defs": {
+    "nonNegativeInt": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "nullableString": {
+      "type": ["string", "null"]
+    },
+    "stringArray": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "game": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "display_name"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "display_name": {"type": "string", "minLength": 1},
+        "slug": {"type": "string"},
+        "dir_path": {
+          "type": "string",
+          "description": "清洗时原始输入目录的诊断信息；阅读器不得依赖或修改这个路径。"
+        },
+        "developer": {"type": "string"},
+        "aliases": {"$ref": "#/$defs/stringArray"},
+        "protagonist_id": {"$ref": "#/$defs/nullableString"},
+        "protagonist_name": {"$ref": "#/$defs/nullableString"}
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lines"],
+      "properties": {
+        "files": {"$ref": "#/$defs/nonNegativeInt"},
+        "lines": {"$ref": "#/$defs/nonNegativeInt"},
+        "characters": {"$ref": "#/$defs/nonNegativeInt"},
+        "scenes": {
+          "$ref": "#/$defs/nonNegativeInt",
+          "description": "内置章节数量（沿用历史字段名）。"
+        },
+        "physical_nonempty_lines": {"$ref": "#/$defs/nonNegativeInt"},
+        "blank_lines": {"$ref": "#/$defs/nonNegativeInt"},
+        "review_lines": {"$ref": "#/$defs/nonNegativeInt"}
+      }
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "layout"],
+      "properties": {
+        "id": {"type": "string"},
+        "name": {"type": "string"},
+        "layout": {"type": "string"}
+      }
+    },
+    "encodingCandidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["encoding", "score"],
+      "properties": {
+        "encoding": {"type": "string"},
+        "score": {"type": "number"},
+        "language": {"type": "string"},
+        "valid": {"type": "boolean"},
+        "reason": {"type": "string"}
+      }
+    },
+    "encodingInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "encoding", "confidence", "ambiguous", "language"],
+      "properties": {
+        "file": {"type": "string"},
+        "encoding": {"type": "string"},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "ambiguous": {"type": "boolean"},
+        "language": {"type": "string"},
+        "has_bom": {"type": "boolean"},
+        "override": {"type": "boolean"},
+        "candidates": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/encodingCandidate"}
+        },
+        "warnings": {"$ref": "#/$defs/stringArray"}
+      }
+    },
+    "fileInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "encoding", "language", "nonempty_lines", "lines", "review_lines"],
+      "properties": {
+        "path": {"type": "string"},
+        "encoding": {"type": "string"},
+        "language": {"type": "string"},
+        "nonempty_lines": {"$ref": "#/$defs/nonNegativeInt"},
+        "lines": {"$ref": "#/$defs/nonNegativeInt"},
+        "review_lines": {"$ref": "#/$defs/nonNegativeInt"}
+      }
+    },
+    "layoutReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["layout", "confidence"],
+      "properties": {
+        "layout": {"type": "string"},
+        "confidence": {"type": "number"},
+        "profile_id": {"$ref": "#/$defs/nullableString"},
+        "features": {
+          "type": "object",
+          "additionalProperties": {"type": "number"}
+        },
+        "sampled_lines": {"$ref": "#/$defs/nonNegativeInt"},
+        "hits": {
+          "type": "object",
+          "additionalProperties": {"type": "integer"}
+        },
+        "samples": {
+          "type": "array",
+          "items": {"type": "object", "additionalProperties": true}
+        },
+        "warnings": {"$ref": "#/$defs/stringArray"}
+      }
+    },
+    "rebindReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stages", "old_missing"],
+      "properties": {
+        "game_id": {"type": "string"},
+        "new_total": {"$ref": "#/$defs/nonNegativeInt"},
+        "old_total": {"$ref": "#/$defs/nonNegativeInt"},
+        "matched_total": {"$ref": "#/$defs/nonNegativeInt"},
+        "stages": {
+          "type": "object",
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        },
+        "old_missing": {"$ref": "#/$defs/nonNegativeInt"},
+        "old_pending": {
+          "type": "array",
+          "items": {"type": "object", "additionalProperties": true}
+        }
+      }
+    },
+    "speakerQuality": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "character_id": {"type": "string"},
+        "name": {"type": "string"},
+        "color": {"type": "string"},
+        "is_special": {"type": "boolean"},
+        "line_count": {"$ref": "#/$defs/nonNegativeInt"},
+        "char_count": {"$ref": "#/$defs/nonNegativeInt"}
+      }
+    },
+    "quality": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "average_confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "speaker_coverage": {"type": "number", "minimum": 0, "maximum": 1},
+        "unknown_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+        "garbled_suspect_lines": {"$ref": "#/$defs/nonNegativeInt"},
+        "accounted_nonempty_lines": {"$ref": "#/$defs/nonNegativeInt"},
+        "accounted_nonempty_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+        "explicit_dropped_nonempty": {"$ref": "#/$defs/nonNegativeInt"},
+        "unmatched_nonempty": {"$ref": "#/$defs/nonNegativeInt"},
+        "duplicate_candidates_preserved": {"$ref": "#/$defs/nonNegativeInt"},
+        "rule_hits": {
+          "type": "object",
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        },
+        "emitted_per_rule": {
+          "type": "object",
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        },
+        "speaker_counts": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/speakerQuality"}
+        }
+      }
+    },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "format_version", "game", "counts"],
+      "properties": {
+        "format": {"const": "mujian.textpack"},
+        "format_version": {"const": 3},
+        "schema": {
+          "type": "string",
+          "description": "历史标记（例如 mujian.textpack.v1）；不是版本判定依据，阅读器以 format_version 为准。"
+        },
+        "generator": {"type": "string"},
+        "generated_at": {"type": "string"},
+        "game": {"$ref": "#/$defs/game"},
+        "profile": {"$ref": "#/$defs/profile"},
+        "counts": {"$ref": "#/$defs/counts"},
+        "encodings": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/encodingInfo"}
+        },
+        "files": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/fileInfo"}
+        },
+        "layout": {"$ref": "#/$defs/layoutReport"},
+        "rebind": {"$ref": "#/$defs/rebindReport"},
+        "quality": {"$ref": "#/$defs/quality"},
+        "warnings": {"$ref": "#/$defs/stringArray"}
+      }
+    },
+    "alias": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alias"],
+      "properties": {
+        "alias": {"type": "string", "minLength": 1},
+        "source": {"type": "string"},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
+    "character": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "canonical_name"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "game_id": {"type": "string"},
+        "canonical_name": {"type": "string", "minLength": 1},
+        "avatar": {"$ref": "#/$defs/nullableString"},
+        "is_protagonist": {"type": "boolean"},
+        "is_builtin": {"type": "boolean"},
+        "is_special": {"type": "boolean"},
+        "description": {"type": "string"},
+        "color": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+        "aliases": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/alias"}
+        },
+        "line_count": {"$ref": "#/$defs/nonNegativeInt"},
+        "char_count": {"$ref": "#/$defs/nonNegativeInt"}
+      }
+    },
+    "charactersFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["game_id", "characters"],
+      "properties": {
+        "game_id": {"type": "string", "minLength": 1},
+        "protagonist_id": {"$ref": "#/$defs/nullableString"},
+        "characters": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/character"}
+        }
+      }
+    },
+    "route": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "game_id", "name", "order"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "game_id": {"type": "string"},
+        "name": {"type": "string", "minLength": 1},
+        "order": {"$ref": "#/$defs/nonNegativeInt"}
+      }
+    },
+    "scene": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "game_id", "route_id", "name", "order", "source_path", "episode_index",
+        "line_count", "char_count", "first_gidx", "last_gidx", "first_line_uid", "last_line_uid"
+      ],
+      "description": "内置章节记录。v3 的历史字段名仍为 scene，不是阅读器的用户自定义场景。",
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "game_id": {"type": "string"},
+        "route_id": {"type": "string"},
+        "name": {"type": "string", "minLength": 1},
+        "order": {"$ref": "#/$defs/nonNegativeInt"},
+        "source_path": {"type": "string"},
+        "episode_index": {"$ref": "#/$defs/nonNegativeInt"},
+        "line_count": {"$ref": "#/$defs/nonNegativeInt"},
+        "char_count": {"$ref": "#/$defs/nonNegativeInt"},
+        "first_gidx": {"type": ["integer", "null"], "minimum": 0},
+        "last_gidx": {"type": ["integer", "null"], "minimum": 0},
+        "first_line_uid": {"$ref": "#/$defs/nullableString"},
+        "last_line_uid": {"$ref": "#/$defs/nullableString"},
+        "created_at": {"$ref": "#/$defs/nullableString"},
+        "updated_at": {"$ref": "#/$defs/nullableString"}
+      }
+    },
+    "scenesFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["game_id", "routes", "scenes"],
+      "properties": {
+        "game_id": {"type": "string", "minLength": 1},
+        "routes": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/route"}
+        },
+        "scenes": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/scene"}
+        }
+      }
+    },
+    "ruby": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base", "reading", "start", "end"],
+      "properties": {
+        "base": {"type": "string", "minLength": 1},
+        "reading": {"type": "string"},
+        "start": {"$ref": "#/$defs/nonNegativeInt"},
+        "end": {"$ref": "#/$defs/nonNegativeInt"}
+      }
+    },
+    "line": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "line_uid", "game_id", "route_id", "scene_id", "order_in_scene", "order_in_file", "gidx",
+        "speaker_id", "raw_speaker", "text", "raw_text", "ruby", "char_count", "sentence_count",
+        "kind", "confidence", "source_rule", "source_path", "episode_index", "source_line_start",
+        "source_line_end", "needs_review", "review_reasons", "removed_tags", "chapter_title", "anchor_status"
+      ],
+      "properties": {
+        "line_uid": {
+          "type": "string",
+          "pattern": "^L[0-9]{7}_[0-9a-f]{6}$",
+          "description": "清洗器分配的持久行 UID，例如 L0000001_f49a41。"
+        },
+        "game_id": {"type": "string", "minLength": 1},
+        "route_id": {"type": "string"},
+        "scene_id": {"type": "string", "minLength": 1},
+        "order_in_scene": {"$ref": "#/$defs/nonNegativeInt"},
+        "order_in_file": {"$ref": "#/$defs/nonNegativeInt"},
+        "gidx": {"$ref": "#/$defs/nonNegativeInt"},
+        "speaker_id": {"type": "string", "minLength": 1},
+        "raw_speaker": {"$ref": "#/$defs/nullableString"},
+        "text": {"type": "string"},
+        "raw_text": {"type": "string"},
+        "ruby": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/ruby"}
+        },
+        "char_count": {"$ref": "#/$defs/nonNegativeInt"},
+        "sentence_count": {"$ref": "#/$defs/nonNegativeInt"},
+        "kind": {
+          "type": "string",
+          "enum": ["dialogue", "narration", "choice", "system"]
+        },
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "source_rule": {"type": "string"},
+        "source_path": {"type": "string"},
+        "episode_index": {"$ref": "#/$defs/nonNegativeInt"},
+        "source_line_start": {"$ref": "#/$defs/nonNegativeInt"},
+        "source_line_end": {"$ref": "#/$defs/nonNegativeInt"},
+        "needs_review": {"type": "boolean"},
+        "review_reasons": {"$ref": "#/$defs/stringArray"},
+        "removed_tags": {"$ref": "#/$defs/stringArray"},
+        "chapter_title": {"$ref": "#/$defs/nullableString"},
+        "anchor_status": {
+          "type": "string",
+          "enum": ["matched_uid", "matched_order", "matched_nearby", "matched_text", "new"]
+        }
+      }
+    }
+  }
+}

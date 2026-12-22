@@ -1,0 +1,42 @@
+schema: 1
+id: generic_name_then_quoted
+name: "通用 · 名字独立行 + 下一行引号台词"
+layout: NAME_THEN_QUOTED
+encoding: auto
+detect:
+  priority: 10
+  probe_patterns:
+    - '^【[^】]+】\s*$'
+    - '^「.+」\s*$'
+    - '^（.+）\s*$'
+game:
+  route_name: "本篇"
+  review:
+    low_confidence_below: 0.8
+normalization:
+  strip_legacy_tokens: true
+steps:
+  - id: speaker_header
+    match: '^【(?P<name>[^】]+)】\s*$'
+    action: set_speaker
+    speaker: "{name}"
+    confidence: 0.93
+  - id: quoted_dialogue
+    match: '^「(?P<text>.+)」\s*$'
+    action: emit
+    speaker: inherit
+    kind: dialogue
+    confidence: 0.95
+  - id: inner_voice
+    match: '^（(?P<text>.+)）\s*$'
+    action: emit
+    speaker: inherit
+    kind: dialogue
+    confidence: 0.82
+  - id: narration
+    match: '^(?P<text>.+)$'
+    action: emit
+    speaker: NARRATION
+    kind: narration
+    confidence: 0.84
+

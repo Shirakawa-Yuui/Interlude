@@ -1,0 +1,319 @@
+"""SQLite schema 与连接工具。服务按请求打开短连接，写入使用事务。"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+import sqlite3
+from typing import Iterator, Optional
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS games (
+    id TEXT PRIMARY KEY,
+    dir_path TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    slug TEXT,
+    aliases TEXT NOT NULL DEFAULT '[]',
+    developer TEXT NOT NULL DEFAULT '',
+    protagonist_id TEXT,
+    protagonist_name TEXT,
+    source_dir TEXT,
+    is_pinned INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    imported_at TEXT NOT NULL,
+    manifest_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS routes (
+    id TEXT PRIMARY KEY,
+    game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    ord INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS scenes (
+    id TEXT PRIMARY KEY,
+    game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+    route_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    ord INTEGER NOT NULL DEFAULT 0,
+    source_path TEXT NOT NULL,
+    episode_index INTEGER NOT NULL DEFAULT 0,
+    line_count INTEGER NOT NULL DEFAULT 0,
+    char_count INTEGER NOT NULL DEFAULT 0,
+    first_gidx INTEGER,
+    last_gidx INTEGER,
+    first_line_uid TEXT,
+    last_line_uid TEXT,
+    is_pinned INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT,
+    updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_scenes_game ON scenes(game_id, ord);
+
+CREATE TABLE IF NOT EXISTS characters (
+    game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    canonical_name TEXT NOT NULL,
+    avatar TEXT,
+    is_protagonist INTEGER NOT NULL DEFAULT 0,
+    is_builtin INTEGER NOT NULL DEFAULT 0,
+    is_special INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    color TEXT NOT NULL DEFAULT '#7c8b82',
+    custom_name TEXT,
+    note TEXT,
+    is_favorite INTEGER NOT NULL DEFAULT 0,
+    is_pinned INTEGER NOT NULL DEFAULT 0,
+    color_custom INTEGER NOT NULL DEFAULT 0,
+    line_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (game_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS character_aliases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    game_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'user',
+    confidence REAL NOT NULL DEFAULT 1.0,
+    created_at TEXT NOT NULL,
+    UNIQUE (game_id, character_id, alias)
+);
+CREATE INDEX IF NOT EXISTS idx_aliases_char ON character_aliases(game_id, character_id);
+
+CREATE TABLE IF NOT EXISTS lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    line_uid TEXT NOT NULL UNIQUE,
+    game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+    route_id TEXT NOT NULL,
+    scene_id TEXT NOT NULL,
+    order_in_scene INTEGER NOT NULL,
+    order_in_file INTEGER NOT NULL,
+    gidx INTEGER NOT NULL,
+    speaker_id TEXT NOT NULL,
+    raw_speaker TEXT,
+    text TEXT NOT NULL,
+    raw_text TEXT NOT NULL,
+    raw_context TEXT NOT NULL DEFAULT '[]',
+    ruby TEXT NOT NULL DEFAULT '[]',
+    char_count INTEGER NOT NULL DEFAULT 0,
+    sentence_count INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'dialogue',
+    confidence REAL NOT NULL DEFAULT 0.0,
+    source_rule TEXT NOT NULL DEFAULT '',
+    source_path TEXT NOT NULL DEFAULT '',
+    episode_index INTEGER NOT NULL DEFAULT 0,
+    source_line_start INTEGER NOT NULL DEFAULT 0,
+    source_line_end INTEGER NOT NULL DEFAULT 0,
+    needs_review INTEGER NOT NULL DEFAULT 0,
+    review_reasons TEXT NOT NULL DEFAULT '[]',
+    removed_tags TEXT NOT NULL DEFAULT '[]',
+    chapter_title TEXT,
+    anchor_status TEXT NOT NULL DEFAULT 'new',
+    overridden INTEGER NOT NULL DEFAULT 0,
+    override_note TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lines_game_gidx ON lines(game_id, gidx);
+CREATE INDEX IF NOT EXISTS idx_lines_scene ON lines(scene_id, gidx);
+CREATE INDEX IF NOT EXISTS idx_lines_route ON lines(route_id, gidx);
+CREATE INDEX IF NOT EXISTS idx_lines_speaker ON lines(game_id, speaker_id, gidx);
+CREATE INDEX IF NOT EXISTS idx_lines_review ON lines(game_id, needs_review, gidx);
+
+-- 中文采用 trigram；不足 3 字的查询在查询层回退到参数化 LIKE。
+CREATE VIRTUAL TABLE IF NOT EXISTS lines_fts USING fts5(
+    text,
+    speaker_search,
+    tokenize='trigram'
+);
+
+CREATE TABLE IF NOT EXISTS line_overrides (
+    line_uid TEXT PRIMARY KEY,
+    game_id TEXT NOT NULL,
+    speaker_id TEXT NOT NULL,
+    kind TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    text TEXT,
+    base_text TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id TEXT PRIMARY KEY,
+    game_id TEXT NOT NULL,
+    line_uid TEXT NOT NULL UNIQUE,
+    folder TEXT NOT NULL DEFAULT '未分类',
+    note TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '[]',
+    fallback TEXT,
+    anchor_status TEXT NOT NULL DEFAULT 'ok',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bookmarks_folder ON bookmarks(folder);
+
+CREATE TABLE IF NOT EXISTS reading_progress (
+    game_id TEXT PRIMARY KEY,
+    line_uid TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chapter_progress (
+    game_id TEXT NOT NULL,
+    scene_id TEXT NOT NULL,
+    line_uid TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (game_id, scene_id)
+);
+
+CREATE TABLE IF NOT EXISTS custom_scenes (
+    id TEXT PRIMARY KEY,
+    game_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '[]',
+    color TEXT NOT NULL DEFAULT '#c15f3f',
+    start_line_uid TEXT NOT NULL,
+    end_line_uid TEXT,
+    end_scope TEXT NOT NULL DEFAULT 'scene' CHECK (end_scope IN ('scene', 'game')),
+    start_fallback TEXT,
+    end_fallback TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    anchor_status TEXT NOT NULL DEFAULT 'ok',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS analysis_cache (
+    cache_key TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_custom_scenes_game ON custom_scenes(game_id, pinned, updated_at);
+
+CREATE TABLE IF NOT EXISTS speaker_stats (
+    game_id TEXT NOT NULL,
+    scope_type TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    line_count INTEGER NOT NULL DEFAULT 0,
+    char_count INTEGER NOT NULL DEFAULT 0,
+    turn_count INTEGER NOT NULL DEFAULT 0,
+    first_line_uid TEXT,
+    last_line_uid TEXT,
+    first_gidx INTEGER,
+    last_gidx INTEGER,
+    PRIMARY KEY (game_id, scope_type, scope_id, character_id)
+);
+
+CREATE TABLE IF NOT EXISTS timeline_buckets (
+    game_id TEXT NOT NULL,
+    scope_type TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    bucket_count INTEGER NOT NULL,
+    bucket_index INTEGER NOT NULL,
+    character_id TEXT NOT NULL,
+    line_count INTEGER NOT NULL DEFAULT 0,
+    char_count INTEGER NOT NULL DEFAULT 0,
+    first_line_uid TEXT,
+    last_line_uid TEXT,
+    PRIMARY KEY (game_id, scope_type, scope_id, bucket_count, bucket_index, character_id)
+);
+
+CREATE TABLE IF NOT EXISTS search_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    query TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'text',
+    filters TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS saved_searches (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    params TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def connect(db_path: Path | str) -> sqlite3.Connection:
+    # FastAPI 的同步生成器依赖可能在线程池的不同线程中进入/退出；连接仍只被
+    # 单个请求顺序使用，因此关闭 sqlite3 的同线程检查。
+    conn = sqlite3.connect(str(db_path), timeout=30.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    return conn
+
+
+def init_db(db_path: Path | str) -> None:
+    p = Path(db_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    conn = connect(p)
+    try:
+        conn.executescript(SCHEMA)
+        # 旧库就地补列（保留已有用户数据）。
+        scene_cols = {r[1] for r in conn.execute("PRAGMA table_info(scenes)").fetchall()}
+        if "created_at" not in scene_cols:
+            conn.execute("ALTER TABLE scenes ADD COLUMN created_at TEXT")
+        if "updated_at" not in scene_cols:
+            conn.execute("ALTER TABLE scenes ADD COLUMN updated_at TEXT")
+        char_cols = {r[1] for r in conn.execute("PRAGMA table_info(characters)").fetchall()}
+        if "is_pinned" not in char_cols:
+            conn.execute("ALTER TABLE characters ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
+        if "color_custom" not in char_cols:
+            conn.execute("ALTER TABLE characters ADD COLUMN color_custom INTEGER NOT NULL DEFAULT 0")
+        game_cols = {r[1] for r in conn.execute("PRAGMA table_info(games)").fetchall()}
+        if "is_pinned" not in game_cols:
+            conn.execute("ALTER TABLE games ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
+        scene_cols2 = {r[1] for r in conn.execute("PRAGMA table_info(scenes)").fetchall()}
+        if "is_pinned" not in scene_cols2:
+            conn.execute("ALTER TABLE scenes ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
+        line_cols = {r[1] for r in conn.execute("PRAGMA table_info(lines)").fetchall()}
+        if "raw_context" not in line_cols:
+            conn.execute("ALTER TABLE lines ADD COLUMN raw_context TEXT NOT NULL DEFAULT '[]'")
+        bookmark_cols = {r[1] for r in conn.execute("PRAGMA table_info(bookmarks)").fetchall()}
+        if "pinned" not in bookmark_cols:
+            conn.execute("ALTER TABLE bookmarks ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        override_cols = {r[1] for r in conn.execute("PRAGMA table_info(line_overrides)").fetchall()}
+        if "text" not in override_cols:
+            conn.execute("ALTER TABLE line_overrides ADD COLUMN text TEXT")
+        if "base_text" not in override_cols:
+            conn.execute("ALTER TABLE line_overrides ADD COLUMN base_text TEXT")
+        # V0.8：收藏分类（收藏夹）整体废弃，旧书签的分类数据一并清空。
+        conn.execute("UPDATE bookmarks SET folder='' WHERE folder IS NOT NULL AND folder!=''")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@contextmanager
+def db_session(db_path: Path | str) -> Iterator[sqlite3.Connection]:
+    conn = connect(db_path)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()

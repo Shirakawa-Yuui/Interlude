@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+.pytest_cache/
+*.egg-info/
+
+# Node / frontend build tools
+node_modules/
+frontend/.vite/
+.npm-cache/
+src/mujian/web_dist/
+frontend/dist/
+
+# Build and QA scratch data
+.tmp/
+.build/
+.tools/
+release/
+artifacts/
+
+# Runtime data (personal library, database, settings, cleaning packs)
+assets/cleaning-packs/
+data/
+*.sqlite3
+*.sqlite3-*
+*.sct
+*.scc
+*.zip
+
+# Local environment / logs / editor files
+.env
+.env.*
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

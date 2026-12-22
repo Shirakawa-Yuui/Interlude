@@ -1,0 +1,67 @@
+{
+  "format": "mujian.rulepack",
+  "format_version": 1,
+  "id": "generic_tagged",
+  "name": "通用 · <speaker> / [speaker] 标签",
+  "description": "",
+  "layout": "TAGGED",
+  "encoding": "auto",
+  "detect": {
+    "priority": 10,
+    "probe_patterns": [
+      "^<[^<>]+>\\s*[「:：]?\\s*\\S",
+      "^\\[[^\\[\\]\\d][^\\[\\]]*\\]\\s*[「:：]?\\s*\\S"
+    ]
+  },
+  "game": {
+    "route_name": "本篇",
+    "review": {
+      "low_confidence_below": 0.8
+    }
+  },
+  "normalization": {
+    "strip_legacy_tokens": true
+  },
+  "steps": [
+    {
+      "id": "angle_quoted",
+      "match": "^<(?P<name>[^<>]+)>\\s*[「:：]?\\s*「(?P<text>.+)」\\s*$",
+      "action": "emit",
+      "speaker": "{name}",
+      "kind": "dialogue",
+      "confidence": 0.95
+    },
+    {
+      "id": "angle_plain",
+      "match": "^<(?P<name>[^<>]+)>\\s*[：:]?\\s*(?P<text>.+)$",
+      "action": "emit",
+      "speaker": "{name}",
+      "kind": "dialogue",
+      "confidence": 0.9
+    },
+    {
+      "id": "bracket_quoted",
+      "match": "^\\[(?P<name>[^\\[\\]\\d][^\\[\\]]*)\\]\\s*[「:：]?\\s*「(?P<text>.+)」\\s*$",
+      "action": "emit",
+      "speaker": "{name}",
+      "kind": "dialogue",
+      "confidence": 0.92
+    },
+    {
+      "id": "bracket_plain",
+      "match": "^\\[(?P<name>[^\\[\\]\\d][^\\[\\]]*)\\]\\s*[：:]?\\s*(?P<text>.+)$",
+      "action": "emit",
+      "speaker": "{name}",
+      "kind": "dialogue",
+      "confidence": 0.88
+    },
+    {
+      "id": "plain_narration",
+      "match": "^(?P<text>.+)$",
+      "action": "emit",
+      "speaker": "NARRATION",
+      "kind": "narration",
+      "confidence": 0.84
+    }
+  ]
+}

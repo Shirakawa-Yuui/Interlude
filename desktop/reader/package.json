@@ -1,0 +1,16 @@
+{
+  "name": "mujian-reader",
+  "productName": "幕间",
+  "version": "1.0.0",
+  "private": true,
+  "description": "幕间（Interlude）桌面版",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "package": "node scripts/package.mjs"
+  },
+  "devDependencies": {
+    "@electron/packager": "^18.3.6",
+    "electron": "^33.4.0"
+  }
+}

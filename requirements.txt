@@ -1,0 +1,6 @@
+fastapi>=0.86
+uvicorn>=0.19
+PyYAML>=6.0
+charset-normalizer>=2.1
+httpx>=0.23
+

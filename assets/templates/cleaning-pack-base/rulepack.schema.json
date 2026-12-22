@@ -1,0 +1,429 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mujian.local/schemas/rulepack.schema.json",
+  "title": "幕间规则包（mujian.rulepack / format_version 1）",
+  "description": "交给清洗器加载的声明式规则包。JSON Schema 负责字段、类型、枚举与范围；正则语法、Ruby 具名组、规则 id 唯一性等运行期语义由 mujian.rulepacks.validate_rulepack_data 检查。未声明的字段不属于契约，LLM 不应输出。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "format_version", "id", "name", "layout", "steps"],
+  "properties": {
+    "format": {
+      "const": "mujian.rulepack",
+      "description": "固定格式标识。"
+    },
+    "format_version": {
+      "const": 1,
+      "description": "规则包格式版本；当前仅支持 1。"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_.-]{2,80}$",
+      "description": "规则包/Profile 的稳定标识，2–80 位字母、数字、下划线、点或连字符。"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "面向用户展示的非空名称。"
+    },
+    "description": {
+      "type": "string",
+      "default": "",
+      "description": "可选说明，写入 manifest.profile / 质量报告，不参与解析。"
+    },
+    "layout": {
+      "$ref": "#/$defs/layout",
+      "description": "这份规则主要针对的原始文本排布类型。"
+    },
+    "encoding": {
+      "$ref": "#/$defs/encoding",
+      "default": "auto",
+      "description": "整部作品的编码；auto 时逐文件检测。"
+    },
+    "encoding_overrides": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "按相对路径覆盖编码，例如 {\"ep01.txt\":\"cp932\"}。运行期应使用受支持的编码名（见 encoding）。"
+    },
+    "for_work": {
+      "type": "string",
+      "minLength": 1,
+      "description": "可选的作品显示名标签，便于人工归档；规则包是否启用由用户是否选择它决定，不用于自动匹配。"
+    },
+    "detect": {
+      "$ref": "#/$defs/detect"
+    },
+    "game": {
+      "$ref": "#/$defs/game"
+    },
+    "normalization": {
+      "$ref": "#/$defs/normalization"
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 60,
+      "items": {
+        "$ref": "#/$defs/step"
+      },
+      "description": "按数组顺序逐条尝试；每条规则 id 必须唯一（唯一性由运行期校验器检查）。"
+    }
+  },
+  "$comment": "运行期额外约束（JSON Schema 无法完整表达）：match / probe_patterns / strip_patterns / ruby pattern 必须是可编译的 Python 正则；Ruby 正则必须含具名组 base 与 reading；steps[].id 不得重复；Python 数值相等语义下 format_version 必须为 1。",
+  "$defs": {
+    "layout": {
+      "type": "string",
+      "enum": [
+        "NAME_THEN_QUOTED",
+        "INLINE_PREFIX",
+        "TAGGED",
+        "STRUCTURED",
+        "PLAIN_NARRATION",
+        "MIXED",
+        "UNKNOWN"
+      ]
+    },
+    "encoding": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "utf-8",
+        "utf-8-sig",
+        "utf-16-le",
+        "utf-16-be",
+        "utf-32-le",
+        "utf-32-be",
+        "gb18030",
+        "cp932",
+        "euc_jp"
+      ]
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["dialogue", "narration", "choice", "system"]
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "set_speaker",
+        "emit",
+        "append_text",
+        "drop",
+        "mark_choice",
+        "chapter",
+        "extract_ruby",
+        "replace"
+      ]
+    },
+    "detect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "priority": {
+          "type": "number",
+          "description": "auto 模式多个默认规则同布局时的优先级；仅默认规则发现流程使用。"
+        },
+        "min_probe_ratio": {
+          "type": "number",
+          "description": "可选的最小探针命中比例；仅作为规则作者/检测流程的提示字段。"
+        },
+        "probe_patterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "用于判断原始排布与默认规则匹配度的 Python 正则列表。"
+        }
+      }
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "low_confidence_below": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "低于此阈值的行进入待复核队列。"
+        },
+        "speaker_patterns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pattern"],
+            "properties": {
+              "pattern": {
+                "type": "string",
+                "description": "与 raw_speaker 比对的 Python 正则。"
+              },
+              "reason": {
+                "type": "string",
+                "default": "speaker_pattern",
+                "description": "命中后写入 review_reasons 的原因码。"
+              }
+            }
+          }
+        }
+      }
+    },
+    "game": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "route_name": {
+          "type": "string"
+        },
+        "display_name": {
+          "type": "string",
+          "description": "默认作品显示名；GUI/CLI 显式传入的显示名优先。"
+        },
+        "slug": {
+          "type": "string",
+          "description": "默认输出目录名；GUI/CLI 显式传入的 slug 优先。"
+        },
+        "developer": {
+          "type": "string"
+        },
+        "protagonist": {
+          "type": "string",
+          "description": "主角的规范角色名；用于 is_protagonist 标记，与 speaker_map 独立。"
+        },
+        "speaker_map": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "{原始说话人标签: 规范角色名或内置角色 ID}。"
+        },
+        "builtin_kind": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/kind"
+          },
+          "description": "按内置角色 ID 覆盖输出 kind，例如 {\"SYSTEM\":\"system\"}。"
+        },
+        "builtin_display_names": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "内置角色的显示名覆盖，例如 {\"NARRATION\":\"旁白\"}；ID 不变。"
+        },
+        "aliases": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "可选：{角色规范名: [别名...]}。用于给实际出现的角色追加别名；当前不用于作品别名。"
+        },
+        "review": {
+          "$ref": "#/$defs/review"
+        }
+      }
+    },
+    "rubyPatternObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pattern"],
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "description": "Python 正则，必须包含具名组 base 与 reading。"
+        },
+        "ignore_case": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "normalization": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "strip_legacy_tokens": {
+          "type": "boolean",
+          "default": true,
+          "description": "是否移除旧演出标记 [l] / [r]（默认 true）。"
+        },
+        "strip_patterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "从输出 text 中移除的正则列表；raw_text 保留原文。"
+        },
+        "protagonist_placeholders": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "统一替换为 {protagonist} 的占位符字面量列表，例如 \"[名字]\"、\"%name%\"。"
+        },
+        "ruby_patterns": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/rubyPatternObject"
+              }
+            ]
+          },
+          "description": "Ruby 注音模式列表；每个模式的正则必须含具名组 base 与 reading。"
+        }
+      }
+    },
+    "stepBase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "match", "action"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "规则 ID；整个 steps 内唯一。"
+        },
+        "match": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Python 正则；引擎对去除首尾空白后的当前行执行 re.search。"
+        },
+        "action": {
+          "$ref": "#/$defs/action"
+        },
+        "speaker": {
+          "type": "string",
+          "description": "规则动作的说话人。set_speaker 必填；emit 可用 inherit 或模板/内置 ID。"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "0–1 的说话人归属/规则置信度；UNKNOWN 会被降至不超过 0.3。"
+        },
+        "kind": {
+          "$ref": "#/$defs/kind"
+        },
+        "text": {
+          "type": "string",
+          "description": "emit / append_text 的文本模板；省略时使用命名组 text，否则使用当前工作文本。"
+        },
+        "joiner": {
+          "type": "string",
+          "description": "append_text 拼接时插入的字符串，默认空串。"
+        },
+        "chapter": {
+          "type": "string",
+          "description": "chapter 动作的标题模板；省略时使用 step.name 或 {title}。"
+        },
+        "name": {
+          "type": "string",
+          "description": "chapter 动作的备用标题模板。"
+        },
+        "replacement": {
+          "type": "string",
+          "description": "replace 动作的替换模板，可使用捕获组。"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "replace 的最大替换次数；0 表示全部。"
+        },
+        "review": {
+          "type": "boolean",
+          "description": "emit 时显式将行标记为待复核。"
+        },
+        "review_reason": {
+          "type": "string",
+          "description": "配合 review:true 使用的原因码，默认 rule_flagged。"
+        },
+        "review_reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "emit 时追加的待复核原因列表。"
+        },
+        "force_kind": {
+          "type": "boolean",
+          "description": "emit 时即使命中 builtin_kind 也保留规则指定的 kind。"
+        },
+        "extract_index": {
+          "type": "boolean",
+          "description": "兼容字段：提示此规则读取 index 捕获组；当前实现只用于报告，不改变 gidx。"
+        }
+      }
+    },
+    "step": {
+      "oneOf": [
+        {
+          "allOf": [
+            {"$ref": "#/$defs/stepBase"},
+            {
+              "properties": {"action": {"const": "set_speaker"}},
+              "required": ["speaker"]
+            }
+          ],
+          "title": "set_speaker：设置后续行的说话人上下文"
+        },
+        {
+          "allOf": [
+            {"$ref": "#/$defs/stepBase"},
+            {"properties": {"action": {"const": "emit"}}}
+          ],
+          "title": "emit：产生一行规范文本"
+        },
+        {
+          "allOf": [
+            {"$ref": "#/$defs/stepBase"},
+            {"properties": {"action": {"const": "append_text"}}}
+          ],
+          "title": "append_text：把文本追加到上一行"
+        },
+        {
+          "allOf": [
+            {"$ref": "#/$defs/stepBase"},
+            {"properties": {"action": {"const": "drop"}}}
+          ],
+          "title": "drop：显式丢弃当前行"
+        },
+        {
+          "allOf": [
+            {"$ref": "#/$defs/stepBase"},
+            {"properties": {"action": {"const": "mark_choice"}}}
+          ],
+          "title": "mark_choice：下一行标为选项"
+        },
+        {
+          "allOf": [
+            {"$ref": "#/$defs/stepBase"},
+            {"properties": {"action": {"const": "chapter"}}}
+          ],
+          "title": "chapter：设置后续行的 chapter_title"
+        },
+        {
+          "allOf": [
+            {"$ref": "#/$defs/stepBase"},
+            {"properties": {"action": {"const": "extract_ruby"}}}
+          ],
+          "title": "extract_ruby：从当前行抽取 Ruby 后继续"
+        },
+        {
+          "allOf": [
+            {"$ref": "#/$defs/stepBase"},
+            {"properties": {"action": {"const": "replace"}}}
+          ],
+          "title": "replace：正则替换工作副本后继续"
+        }
+      ]
+    }
+  }
+}

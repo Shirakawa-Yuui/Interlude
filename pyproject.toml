@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mujian-atelier"
+version = "1.0.0"
+description = "幕间（Interlude）：文本清洗、标准文本包阅读与分析工作台"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "fastapi>=0.86",
+  "uvicorn>=0.19",
+  "PyYAML>=6.0",
+  "charset-normalizer>=2.1",
+  "httpx>=0.23",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+mujian = "mujian.cli:main"
+mujian-reader-server = "mujian.reader_server:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mujian = ["profiles/*.yaml", "profiles/*.yml", "default_rulepacks/*.json", "web_dist/*", "web_dist/assets/*"]

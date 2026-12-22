@@ -1,0 +1,42 @@
+schema: 1
+id: generic_inline_prefix
+name: "通用 · 名前「台词」/ 名前：台词"
+layout: INLINE_PREFIX
+encoding: auto
+detect:
+  priority: 10
+  probe_patterns:
+    - '^[^「」:：]{1,12}\s*[「:：]\s*\S'
+    - '^「.+」\s*$'
+game:
+  route_name: "本篇"
+  review:
+    low_confidence_below: 0.8
+normalization:
+  strip_legacy_tokens: true
+steps:
+  - id: name_colon_quote
+    match: '^(?P<name>[^「」:：]{1,12})\s*[:：]\s*「(?P<text>.+)」\s*$'
+    action: emit
+    speaker: "{name}"
+    kind: dialogue
+    confidence: 0.94
+  - id: name_quote
+    match: '^(?P<name>[^「」]{1,12})「(?P<text>.+)」\s*$'
+    action: emit
+    speaker: "{name}"
+    kind: dialogue
+    confidence: 0.94
+  - id: name_colon_plain
+    match: '^(?P<name>[^：:]{1,12})\s*[:：]\s*(?P<text>.+)$'
+    action: emit
+    speaker: "{name}"
+    kind: dialogue
+    confidence: 0.83
+  - id: plain_narration
+    match: '^(?P<text>.+)$'
+    action: emit
+    speaker: NARRATION
+    kind: narration
+    confidence: 0.85
+
