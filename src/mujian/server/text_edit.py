@@ -10,6 +10,7 @@ from typing import Any, Dict
 from ..normalization import count_chars, count_sentences
 from ..reports import write_report
 from .db import utcnow
+from .importer import mark_package_imported
 
 MAX_TEXT_LENGTH = 20000
 
@@ -165,6 +166,7 @@ def save_line_text(conn: sqlite3.Connection, library_root: Path | str, line_uid:
     )
     _refresh_line_fts(conn, int(row["id"]), new_text)
     _recalc_stats(conn, gid)
+    mark_package_imported(conn, _package_dir(library_root, gid), gid)
     return {"changed": True, "line_uid": line_uid, "text": new_text, "standard_text": base, "has_text_override": True, "can_restore": True}
 
 
@@ -185,4 +187,5 @@ def restore_line_text(conn: sqlite3.Connection, library_root: Path | str, line_u
     )
     _refresh_line_fts(conn, int(row["id"]), base)
     _recalc_stats(conn, gid)
+    mark_package_imported(conn, _package_dir(library_root, gid), gid)
     return {"changed": True, "line_uid": line_uid, "text": base, "standard_text": base, "has_text_override": False, "can_restore": False}

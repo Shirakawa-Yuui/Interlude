@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from difflib import SequenceMatcher
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -12,6 +13,52 @@ from .analytics import rebuild_preaggregates
 from .character_meta import assign_default_colors
 from .db import utcnow
 from ..normalization import count_chars, count_sentences
+
+IMPORT_CACHE_VERSION = "interlude-import-v1"
+
+
+def package_import_signature(package_dir: Path) -> str:
+    """只对导入真正读取的文件做内容指纹；文件未变时启动无需重新导入。"""
+    digest = hashlib.sha256(IMPORT_CACHE_VERSION.encode("utf-8"))
+    for name in ("manifest.json", "characters.json", "scenes.json", "textpack.jsonl"):
+        file = package_dir / name
+        digest.update(b"\0" + name.encode("utf-8") + b"\0")
+        if file.is_file():
+            with file.open("rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+        else:
+            digest.update(b"<missing>")
+    return digest.hexdigest()
+
+
+def _stamp_key(game_id: str) -> str:
+    return "library_import_stamp:" + game_id
+
+
+def mark_package_imported(conn: sqlite3.Connection, package_dir: Path | str, game_id: Optional[str] = None) -> Optional[str]:
+    p = Path(package_dir).expanduser().resolve()
+    if not game_id:
+        try:
+            game_id = str(json.loads((p / "manifest.json").read_text(encoding="utf-8")).get("game", {}).get("id", ""))
+        except Exception:
+            return None
+    if not game_id:
+        return None
+    signature = package_import_signature(p)
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (_stamp_key(game_id), signature),
+    )
+    return signature
+
+
+def _stored_import_signature(conn: sqlite3.Connection, game_id: str) -> Optional[str]:
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (_stamp_key(game_id),)).fetchone()
+    return str(row[0]) if row else None
 
 
 def resolve_package_dir(path: Path | str) -> Path:
@@ -434,6 +481,7 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
         (game_id,),
     )
     rebind = rebind_user_anchors(conn, game_id)
+    mark_package_imported(conn, p, game_id)
     return {
         "game_id": game_id,
         "display_name": display_name,
@@ -450,19 +498,44 @@ def import_all_packages(conn: sqlite3.Connection, dist_dir: Path | str) -> Dict[
     root = Path(dist_dir).expanduser().resolve()
     imported: List[Dict[str, Any]] = []
     errors: List[Dict[str, str]] = []
+    skipped: List[str] = []
     if root.exists():
         candidates = sorted(c for c in root.iterdir() if c.is_dir() and (c / "manifest.json").exists())
     else:
         candidates = []
     for c in candidates:
         try:
+            manifest = json.loads((c / "manifest.json").read_text(encoding="utf-8"))
+            gid = str(manifest.get("game", {}).get("id", ""))
+            signature = package_import_signature(c)
+            if gid:
+                stored = _stored_import_signature(conn, gid)
+                if stored == signature:
+                    skipped.append(gid)
+                    continue
+                if stored is None:
+                    # 升级自未缓存版本：旧版启动时总会全量重导，库里已有该作品说明 DB 已是最新，直接采纳缓存。
+                    row = conn.execute("SELECT 1 FROM games WHERE id=?", (gid,)).fetchone()
+                    line_count = conn.execute("SELECT COUNT(*) FROM lines WHERE game_id=?", (gid,)).fetchone()[0] if row else 0
+                    if row and line_count > 0:
+                        conn.execute(
+                            "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (_stamp_key(gid), signature),
+                        )
+                        conn.commit()
+                        skipped.append(gid)
+                        continue
             imported.append(import_textpack(conn, c))
             conn.commit()
         except Exception as exc:
             conn.rollback()
             errors.append({"package": str(c), "error": str(exc)})
-    combined = rebind_user_anchors(conn)
+    combined = rebind_user_anchors(conn) if (imported or errors) else {
+        "bookmarks_ok": 0, "bookmarks_rebound": 0, "bookmarks_pending": 0,
+        "scenes_ok": 0, "scenes_rebound": 0, "scenes_pending": 0, "scenes_invalid": 0, "details": [],
+    }
     combined["imported"] = [{k: v for k, v in item.items() if k != "rebind"} for item in imported]
+    combined["skipped"] = skipped
     combined["errors"] = errors
     combined["at"] = utcnow()
     conn.execute(

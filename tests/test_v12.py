@@ -25,14 +25,14 @@ from mujian.server.app import create_app
 class V12Tests(unittest.TestCase):
     def test_single_release_version_and_naming(self):
         info = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))
-        self.assertEqual(info["version"], "1.0.4")
+        self.assertEqual(info["version"], "1.0.5")
         self.assertEqual(info["name"], "幕间")
         self.assertEqual(info["name_en"], "Interlude")
         self.assertEqual(mujian.__version__, info["version"])
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.0.4"', pyproject)
+        self.assertIn('version = "1.0.5"', pyproject)
         reader_pkg = json.loads((ROOT / "desktop" / "reader" / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(reader_pkg["version"], "1.0.4")
+        self.assertEqual(reader_pkg["version"], "1.0.5")
         self.assertEqual(reader_pkg["productName"], "幕间")
         self.assertNotIn("幕间阅读器", (ROOT / "desktop" / "reader" / "main.cjs").read_text(encoding="utf-8"))
         self.assertNotIn("幕间 · 阅读器", (ROOT / "frontend" / "src" / "router.ts").read_text(encoding="utf-8"))
@@ -45,7 +45,7 @@ class V12Tests(unittest.TestCase):
             client = TestClient(app)
             health = client.get("/api/health")
             self.assertEqual(health.status_code, 200)
-            self.assertEqual(health.json()["version"], "1.0.4")
+            self.assertEqual(health.json()["version"], "1.0.5")
 
     def test_brand_icon_has_expected_sizes(self):
         from PIL import Image
@@ -127,6 +127,54 @@ class V12Tests(unittest.TestCase):
             self.assertFalse(json.loads(proc2.stdout.strip())["migrated"])
             self.assertEqual((new_dir / "mujian.sqlite3").read_text(encoding="utf-8"), "new-data")
 
+    def test_unchanged_library_packages_skip_reimport(self):
+        from mujian.server.db import connect, init_db
+        from mujian.server.importer import import_all_packages
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            base = Path(td)
+            library = base / "library"
+            package = library / "g_cache"
+            package.mkdir(parents=True)
+            gid = "g_cache"
+            manifest = {
+                "format": "mujian.textpack", "format_version": 3,
+                "game": {"id": gid, "display_name": "缓存测试"}, "counts": {"lines": 1},
+            }
+            line = {
+                "line_uid": "L1_abcdef", "game_id": gid, "scene_id": "s1", "speaker_id": "c1",
+                "text": "缓存测试台词", "raw_text": "缓存测试台词", "kind": "narration",
+                "gidx": 0, "order_in_file": 0, "source_path": "a.txt", "source_line_start": 1, "source_line_end": 1,
+            }
+            (package / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            (package / "characters.json").write_text(json.dumps({"characters": [{"id": "c1", "game_id": gid, "canonical_name": "旁白"}]}, ensure_ascii=False), encoding="utf-8")
+            (package / "scenes.json").write_text(json.dumps({"scenes": [{"id": "s1", "game_id": gid, "name": "第一章"}]}, ensure_ascii=False), encoding="utf-8")
+            (package / "textpack.jsonl").write_text(json.dumps(line, ensure_ascii=False) + "\n", encoding="utf-8")
+            db = base / "test.sqlite3"
+            init_db(db)
+            conn = connect(db)
+            try:
+                first = import_all_packages(conn, library)
+                self.assertEqual(len(first["imported"]), 1)
+                self.assertEqual(first["skipped"], [])
+                second = import_all_packages(conn, library)
+                self.assertEqual(second["imported"], [])
+                self.assertEqual(second["skipped"], [gid])
+                # 模拟从没有缓存的旧版本升级：数据库已有作品时直接采纳，不重导。
+                conn.execute("DELETE FROM meta WHERE key LIKE 'library_import_stamp:%'")
+                conn.commit()
+                adopted = import_all_packages(conn, library)
+                self.assertEqual(adopted["imported"], [])
+                self.assertEqual(adopted["skipped"], [gid])
+                # 包内容变化必须重新导入。
+                line["text"] = "缓存测试台词（已修改）"
+                (package / "textpack.jsonl").write_text(json.dumps(line, ensure_ascii=False) + "\n", encoding="utf-8")
+                changed = import_all_packages(conn, library)
+                self.assertEqual(len(changed["imported"]), 1)
+                self.assertEqual(changed["skipped"], [])
+            finally:
+                conn.close()
+
     def test_incremental_release_bundle_structure(self):
         script = ROOT / "scripts" / "make_update_bundle.py"
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
@@ -149,12 +197,12 @@ class V12Tests(unittest.TestCase):
             out = base / "releases"
             subprocess.run([sys.executable, "-X", "utf8", str(script), "--app-dir", str(app), "--project-root", str(project), "--output-root", str(out)], check=True, capture_output=True)
             channel = out / "stable"
-            version = channel / "1.0.4"
+            version = channel / "1.0.5"
             latest = json.loads((channel / "latest.json").read_text(encoding="utf-8"))
             version_manifest = json.loads((version / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(latest, version_manifest)
             self.assertEqual(latest["name"], "Interlude")
-            self.assertEqual(latest["version"], "1.0.4")
+            self.assertEqual(latest["version"], "1.0.5")
             self.assertEqual(latest["channel"], "stable")
             self.assertEqual(set(latest["components"]), {"shell", "web", "templates", "backend"})
             self.assertEqual(latest["components"]["web"]["target"], "resources/web")
@@ -171,19 +219,19 @@ class V12Tests(unittest.TestCase):
                 self.assertIn("Interlude-win32-x64/resources/web/index.html", names)
                 self.assertIn("Interlude-win32-x64/resources/components.json", names)
                 local = json.loads(zf.read("Interlude-win32-x64/resources/components.json"))
-                self.assertEqual(local["version"], "1.0.4")
+                self.assertEqual(local["version"], "1.0.5")
                 self.assertEqual(set(local["components"]), {"shell", "web", "templates", "backend"})
             self.assertEqual(hashlib.sha256(full.read_bytes()).hexdigest(), latest["full"]["sha256"])
-            gh_dir = base / "github-release" / "v1.0.4"
+            gh_dir = base / "github-release" / "v1.0.5"
             gh_manifest = json.loads((gh_dir / "latest.json").read_text(encoding="utf-8"))
             self.assertEqual(gh_manifest["github"]["repository"], "Shirakawa-Yuui/Interlude")
-            self.assertEqual(gh_manifest["github"]["tag"], "v1.0.4")
+            self.assertEqual(gh_manifest["github"]["tag"], "v1.0.5")
             self.assertEqual(
                 gh_manifest["github"]["check_url"],
                 "https://github.com/Shirakawa-Yuui/Interlude/releases/latest/download/latest.json",
             )
             for meta in list(gh_manifest["components"].values()) + [gh_manifest["full"]]:
-                self.assertTrue(meta["url"].startswith("https://github.com/Shirakawa-Yuui/Interlude/releases/download/v1.0.4/"))
+                self.assertTrue(meta["url"].startswith("https://github.com/Shirakawa-Yuui/Interlude/releases/download/v1.0.5/"))
                 self.assertTrue((gh_dir / meta["url"].rsplit("/", 1)[-1]).is_file())
 
 

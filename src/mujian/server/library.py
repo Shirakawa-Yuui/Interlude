@@ -15,6 +15,7 @@ from .analytics import rebuild_preaggregates
 from .db import utcnow
 from .importer import (
     import_textpack,
+    mark_package_imported,
     rebuild_fts_for_game,
     rebind_user_anchors,
 )
@@ -313,6 +314,7 @@ def rename_chapter(conn: sqlite3.Connection, library_dir: Path | str, gid: str, 
         raise LibraryError("标准包的 scenes.json 中找不到该章节")
     scenes_path.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     conn.execute("UPDATE scenes SET name=?, updated_at=? WHERE id=? AND game_id=?", (name, utcnow(), chapter_id, gid))
+    mark_package_imported(conn, pkg, gid)
     return {"id": chapter_id, "game_id": gid, "name": name}
 
 
@@ -374,6 +376,10 @@ def delete_chapter(conn: sqlite3.Connection, library_dir: Path | str, config_dir
     conn.execute("DELETE FROM analysis_cache WHERE cache_key LIKE ?", (gid + "%",))
     try:
         rebind_user_anchors(conn, gid)
+    except Exception:
+        pass
+    try:
+        mark_package_imported(conn, pkg, gid)
     except Exception:
         pass
     return {"game_id": gid, "chapter_id": chapter_id, "removed_lines": removed, "remaining_lines": len(kept_lines), "remaining_chapters": len(kept_scenes)}
