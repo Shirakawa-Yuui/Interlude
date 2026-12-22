@@ -61,6 +61,7 @@ const updateInfo = ref<{ currentVersion: string; latestVersion: string; availabl
 const updateBusy = ref(false)
 const updateMessage = ref('')
 const desktopUpdateSupported = computed(() => !!window.mujian?.checkUpdate)
+let startupWatchStopped = false
 const bootError = ref('')
 const contextMenu = ref<ContextMenuState | null>(null)
 const ctxMenuEl = ref<HTMLElement | null>(null)
@@ -350,6 +351,24 @@ async function boot(preferred?: string) {
   try { await reloadAll(preferred) }
   catch (e) { bootError.value = errorMessage(e) }
   finally { booting.value = false }
+}
+async function watchStartupRefresh() {
+  try {
+    const first = await api.get<{ startup_phase?: string }>('/api/health')
+    if (!first.startup_phase || first.startup_phase === 'done') return
+    while (!startupWatchStopped) {
+      await new Promise((resolve) => window.setTimeout(resolve, 500))
+      if (startupWatchStopped) return
+      let status: { phase?: string; errors?: string[] }
+      try { status = await api.get<{ phase?: string; errors?: string[] }>('/api/startup-status') }
+      catch { return }
+      if (status.phase === 'done') {
+        await reloadAll(selectedGameId.value || undefined, true)
+        if (status.errors?.length) v3Toast('后台整理完成，但有部分数据未能载入', 'error', 5200)
+        return
+      }
+    }
+  } catch { /* 老版本后端没有启动状态接口时保持静默 */ }
 }
 function persistLast() { try { if (selectedGameId.value) localStorage.setItem('mujian:v3:last-game', selectedGameId.value) } catch {} }
 
@@ -831,9 +850,10 @@ onMounted(async () => {
     // 没有作品时默认进入清洗；有作品（含历史阅览记录）则进入对白并选中恢复 / 首个作品。
     mode.value = games.value.length ? 'dialogue' : 'clean'
   } catch (e) { bootError.value = errorMessage(e) }
-  finally { booting.value = false }
+  finally { booting.value = false; void watchStartupRefresh() }
 })
 onBeforeUnmount(() => {
+  startupWatchStopped = true
   window.removeEventListener('click', closeMenus)
   window.removeEventListener('keydown', onWorkspaceKey)
   window.removeEventListener('dragend', resetSidebarFileDrag)

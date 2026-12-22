@@ -114,6 +114,7 @@ function startBackend(port, dataDir) {
     cwd = devRoot
     env = { ...process.env, PYTHONPATH: path.join(devRoot, 'src') + (process.env.PYTHONPATH ? ';' + process.env.PYTHONPATH : '') }
   }
+  env = { ...env, MUJIAN_DEFER_STARTUP: '1' }
   args = args || []
   args.push('--host', '127.0.0.1', '--port', String(port), '--data-dir', dataDir)
   backend = spawn(cmd, args, { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })

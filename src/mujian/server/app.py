@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import threading
+import time
 from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import quote
 import uuid
@@ -215,6 +216,7 @@ def create_app(
     auto_import: bool = True,
     library_dir: Optional[Path | str] = None,
     config_dir: Optional[Path | str] = None,
+    defer_startup: Optional[bool] = None,
 ) -> FastAPI:
     root = _PROJECT_ROOT
     data_root = Path(data_dir or os.environ.get("MUJIAN_DATA_DIR") or root / "data").expanduser().resolve()
@@ -228,43 +230,73 @@ def create_app(
     config_root.mkdir(parents=True, exist_ok=True)
     init_db(db_file)
 
-    startup_info: Dict[str, Any] = {"import": None, "errors": []}
-    if auto_import:
-        # 首次启动/测试：如果库为空但本地有示例标准包，则把有效标准包复制进库。
-        existing_lib = [c for c in library_root.iterdir() if c.is_dir() and (c / "manifest.json").is_file()]
-        if not existing_lib and dist_root.exists() and dist_root.resolve() != library_root:
-            for src in sorted(c for c in dist_root.iterdir() if c.is_dir() and (c / "manifest.json").is_file()):
-                if validate_package_dir(src):
-                    continue
-                gid = str(json.loads((src / "manifest.json").read_text(encoding="utf-8")).get("game", {}).get("id", ""))
-                if not gid or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", gid):
-                    continue
-                dest = library_root / gid
-                if not dest.exists():
-                    try:
-                        shutil.copytree(src, dest)
-                    except OSError as exc:
-                        startup_info["errors"].append(f"seed copy {src}: {exc}")
-        conn = connect(db_file)
+    startup_info: Dict[str, Any] = {"import": None, "errors": [], "phase": "pending", "deferred": False, "started_at": None, "finished_at": None}
+
+    def run_startup_work() -> None:
+        """导入缓存校验与启动维护。可同步执行，也可在服务开始响应后放到后台。"""
+        startup_info["phase"] = "running"
+        startup_info["started_at"] = time.time()
         try:
-            startup_info["import"] = import_all_packages(conn, library_root)
-        except Exception as exc:  # 启动不应因一份坏文本包而彻底不可用。
-            conn.rollback()
-            startup_info["errors"].append(str(exc))
+            if auto_import:
+                # 首次启动/测试：如果库为空但本地有示例标准包，则把有效标准包复制进库。
+                existing_lib = [c for c in library_root.iterdir() if c.is_dir() and (c / "manifest.json").is_file()]
+                if not existing_lib and dist_root.exists() and dist_root.resolve() != library_root:
+                    for src in sorted(c for c in dist_root.iterdir() if c.is_dir() and (c / "manifest.json").is_file()):
+                        if validate_package_dir(src):
+                            continue
+                        gid = str(json.loads((src / "manifest.json").read_text(encoding="utf-8")).get("game", {}).get("id", ""))
+                        if not gid or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", gid):
+                            continue
+                        dest = library_root / gid
+                        if not dest.exists():
+                            try:
+                                shutil.copytree(src, dest)
+                            except OSError as exc:
+                                startup_info["errors"].append(f"seed copy {src}: {exc}")
+                conn = connect(db_file)
+                try:
+                    startup_info["import"] = import_all_packages(conn, library_root)
+                except Exception as exc:  # 启动不应因一份坏文本包而彻底不可用。
+                    conn.rollback()
+                    startup_info["errors"].append(str(exc))
+                finally:
+                    conn.close()
+            # 启动维护：清理旧的重叠场景；给非自定义角色分配不重复默认色（系统桶统一灰）。
+            # 自定义颜色 color_custom=1 永不被覆盖。
+            try:
+                mconn = connect(db_file)
+                try:
+                    startup_info["removed_overlapping_scenes"] = cleanup_overlapping_scenes(mconn)
+                    startup_info["recolored_characters"] = assign_all_default_colors(mconn)
+                    mconn.commit()
+                finally:
+                    mconn.close()
+            except Exception as exc:
+                startup_info["errors"].append(f"maintenance: {exc}")
+        except Exception as exc:
+            startup_info["errors"].append(f"startup: {exc}")
         finally:
-            conn.close()
-    # 启动维护：清理旧的重叠场景；给非自定义角色分配不重复默认色（系统桶统一灰）。
-    # 自定义颜色 color_custom=1 永不被覆盖。
-    try:
-        mconn = connect(db_file)
-        try:
-            startup_info["removed_overlapping_scenes"] = cleanup_overlapping_scenes(mconn)
-            startup_info["recolored_characters"] = assign_all_default_colors(mconn)
-            mconn.commit()
-        finally:
-            mconn.close()
-    except Exception as exc:
-        startup_info["errors"].append(f"maintenance: {exc}")
+            startup_info["finished_at"] = time.time()
+            startup_info["phase"] = "done"
+
+    if defer_startup is None:
+        defer_startup = os.environ.get("MUJIAN_DEFER_STARTUP") == "1"
+    if defer_startup:
+        startup_info["phase"] = "queued"
+        startup_info["deferred"] = True
+
+        def delayed_startup() -> None:
+            # 先给窗口首帧和作品目录查询让出时间；导入/重建随即在后台继续。
+            try:
+                delay = float(os.environ.get("MUJIAN_DEFER_STARTUP_DELAY", "2.5"))
+            except ValueError:
+                delay = 2.5
+            time.sleep(max(0.0, delay))
+            run_startup_work()
+
+        threading.Thread(target=delayed_startup, name="interlude-startup", daemon=True).start()
+    else:
+        run_startup_work()
 
     app = FastAPI(title="幕间 API", version=__version__, description="幕间（Interlude）")
     app.state.db_file = db_file
@@ -306,6 +338,17 @@ def create_app(
             "dist_root": str(app.state.dist_root),
             "last_rebind": jload(meta["value"], {}) if meta else None,
             "startup_errors": startup_info["errors"],
+            "startup_phase": startup_info.get("phase", "done"),
+        }
+
+    @app.get("/api/startup-status")
+    def startup_status():
+        return {
+            "phase": startup_info.get("phase", "done"),
+            "deferred": bool(startup_info.get("deferred")),
+            "errors": startup_info.get("errors", []),
+            "started_at": startup_info.get("started_at"),
+            "finished_at": startup_info.get("finished_at"),
         }
 
     @app.get("/api/overview")

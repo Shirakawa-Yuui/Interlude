@@ -25,14 +25,14 @@ from mujian.server.app import create_app
 class V12Tests(unittest.TestCase):
     def test_single_release_version_and_naming(self):
         info = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))
-        self.assertEqual(info["version"], "1.0.5")
+        self.assertEqual(info["version"], "1.0.6")
         self.assertEqual(info["name"], "幕间")
         self.assertEqual(info["name_en"], "Interlude")
         self.assertEqual(mujian.__version__, info["version"])
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.0.5"', pyproject)
+        self.assertIn('version = "1.0.6"', pyproject)
         reader_pkg = json.loads((ROOT / "desktop" / "reader" / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(reader_pkg["version"], "1.0.5")
+        self.assertEqual(reader_pkg["version"], "1.0.6")
         self.assertEqual(reader_pkg["productName"], "幕间")
         self.assertNotIn("幕间阅读器", (ROOT / "desktop" / "reader" / "main.cjs").read_text(encoding="utf-8"))
         self.assertNotIn("幕间 · 阅读器", (ROOT / "frontend" / "src" / "router.ts").read_text(encoding="utf-8"))
@@ -45,7 +45,7 @@ class V12Tests(unittest.TestCase):
             client = TestClient(app)
             health = client.get("/api/health")
             self.assertEqual(health.status_code, 200)
-            self.assertEqual(health.json()["version"], "1.0.5")
+            self.assertEqual(health.json()["version"], "1.0.6")
 
     def test_brand_icon_has_expected_sizes(self):
         from PIL import Image
@@ -175,6 +175,28 @@ class V12Tests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_deferred_startup_returns_before_background_work(self):
+        import os
+        import time
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, patch.dict(os.environ, {"MUJIAN_DEFER_STARTUP_DELAY": "0.05"}):
+            started = time.monotonic()
+            app = create_app(
+                data_dir=Path(td) / "data", dist_dir=Path(td) / "empty-dist",
+                auto_import=True, web_dir=ROOT / "src" / "mujian" / "web_dist", defer_startup=True,
+            )
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertEqual(app.state.startup_info["phase"], "queued")
+            client = TestClient(app)
+            started = time.monotonic()
+            while app.state.startup_info["phase"] != "done" and time.monotonic() - started < 5:
+                time.sleep(0.02)
+            self.assertEqual(app.state.startup_info["phase"], "done")
+            self.assertEqual(app.state.startup_info["errors"], [])
+            self.assertEqual(client.get("/api/startup-status").json()["phase"], "done")
+            self.assertEqual(client.get("/api/health").json()["startup_phase"], "done")
+
     def test_incremental_release_bundle_structure(self):
         script = ROOT / "scripts" / "make_update_bundle.py"
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
@@ -197,12 +219,12 @@ class V12Tests(unittest.TestCase):
             out = base / "releases"
             subprocess.run([sys.executable, "-X", "utf8", str(script), "--app-dir", str(app), "--project-root", str(project), "--output-root", str(out)], check=True, capture_output=True)
             channel = out / "stable"
-            version = channel / "1.0.5"
+            version = channel / "1.0.6"
             latest = json.loads((channel / "latest.json").read_text(encoding="utf-8"))
             version_manifest = json.loads((version / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(latest, version_manifest)
             self.assertEqual(latest["name"], "Interlude")
-            self.assertEqual(latest["version"], "1.0.5")
+            self.assertEqual(latest["version"], "1.0.6")
             self.assertEqual(latest["channel"], "stable")
             self.assertEqual(set(latest["components"]), {"shell", "web", "templates", "backend"})
             self.assertEqual(latest["components"]["web"]["target"], "resources/web")
@@ -219,19 +241,19 @@ class V12Tests(unittest.TestCase):
                 self.assertIn("Interlude-win32-x64/resources/web/index.html", names)
                 self.assertIn("Interlude-win32-x64/resources/components.json", names)
                 local = json.loads(zf.read("Interlude-win32-x64/resources/components.json"))
-                self.assertEqual(local["version"], "1.0.5")
+                self.assertEqual(local["version"], "1.0.6")
                 self.assertEqual(set(local["components"]), {"shell", "web", "templates", "backend"})
             self.assertEqual(hashlib.sha256(full.read_bytes()).hexdigest(), latest["full"]["sha256"])
-            gh_dir = base / "github-release" / "v1.0.5"
+            gh_dir = base / "github-release" / "v1.0.6"
             gh_manifest = json.loads((gh_dir / "latest.json").read_text(encoding="utf-8"))
             self.assertEqual(gh_manifest["github"]["repository"], "Shirakawa-Yuui/Interlude")
-            self.assertEqual(gh_manifest["github"]["tag"], "v1.0.5")
+            self.assertEqual(gh_manifest["github"]["tag"], "v1.0.6")
             self.assertEqual(
                 gh_manifest["github"]["check_url"],
                 "https://github.com/Shirakawa-Yuui/Interlude/releases/latest/download/latest.json",
             )
             for meta in list(gh_manifest["components"].values()) + [gh_manifest["full"]]:
-                self.assertTrue(meta["url"].startswith("https://github.com/Shirakawa-Yuui/Interlude/releases/download/v1.0.5/"))
+                self.assertTrue(meta["url"].startswith("https://github.com/Shirakawa-Yuui/Interlude/releases/download/v1.0.6/"))
                 self.assertTrue((gh_dir / meta["url"].rsplit("/", 1)[-1]).is_file())
 
 
