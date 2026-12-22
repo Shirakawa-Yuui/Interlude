@@ -212,6 +212,7 @@ class V12Tests(unittest.TestCase):
                 "resources/web/index.html": "<h1>幕间</h1>",
                 "resources/templates/cleaning-pack-base/README.md": "template",
                 "resources/backend/mujian-reader-server.exe": "fake-backend",
+                "resources/backend/_internal/demo.txt": "onedir-runtime",
             }.items():
                 p = app / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -228,12 +229,17 @@ class V12Tests(unittest.TestCase):
             self.assertEqual(latest["channel"], "stable")
             self.assertEqual(set(latest["components"]), {"shell", "web", "templates", "backend"})
             self.assertEqual(latest["components"]["web"]["target"], "resources/web")
+            self.assertEqual(latest["components"]["backend"]["target"], "resources/backend")
             for name, meta in latest["components"].items():
                 archive = channel / meta["url"]
                 self.assertTrue(archive.is_file(), archive)
                 self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), meta["sha256"])
                 with zipfile.ZipFile(archive) as zf:
                     self.assertTrue(any(n.startswith(meta["target"]) for n in zf.namelist()), name)
+            backend_zip = channel / latest["components"]["backend"]["url"]
+            with zipfile.ZipFile(backend_zip) as zf:
+                self.assertIn("resources/backend/mujian-reader-server.exe", zf.namelist())
+                self.assertIn("resources/backend/_internal/demo.txt", zf.namelist())
             full = channel / latest["full"]["url"]
             self.assertTrue(full.is_file())
             with zipfile.ZipFile(full) as zf:
@@ -255,6 +261,11 @@ class V12Tests(unittest.TestCase):
             for meta in list(gh_manifest["components"].values()) + [gh_manifest["full"]]:
                 self.assertTrue(meta["url"].startswith("https://github.com/Shirakawa-Yuui/Interlude/releases/download/v1.1.2/"))
                 self.assertTrue((gh_dir / meta["url"].rsplit("/", 1)[-1]).is_file())
+
+    def test_backend_build_uses_onedir(self):
+        script = (ROOT / "scripts" / "build_desktop.ps1").read_text(encoding="utf-8")
+        self.assertIn("--onedir", script)
+        self.assertNotIn("--onefile", script)
 
 
 if __name__ == "__main__":

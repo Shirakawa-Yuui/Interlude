@@ -128,8 +128,8 @@ function startBackend(port, dataDir) {
     }
     cmd = backendExe
     cwd = path.dirname(backendExe)
-    // PyInstaller --onefile 会在 TEMP 下解压 _MEI* 运行目录。为本次后端单独建一个
-    // 会话临时目录，退出时 taskkill 后整体清理，避免每次启动残留约 27MB。
+    // onedir 后端不再每次解压 _MEI* 运行目录；仍为本次后端单独建一个会话临时目录，
+    // 退出时 taskkill 后整体清理，限制临时文件残留。
     const runTemp = path.join(exeDir, 'InterludeData', 'tmp', `backend-${process.pid}-${Date.now()}`)
     fs.mkdirSync(runTemp, { recursive: true })
     backendTempDir = runTemp
@@ -165,8 +165,7 @@ function stopBackend() {
   if (backend) {
     try {
       if (process.platform === 'win32' && backend.pid) {
-        // PyInstaller --onefile 是“引导进程 + 真正后端”两层进程；只杀父进程会留下孤儿后端。
-        // taskkill /T 结束整个进程树，确保关闭窗口后不残留服务。
+        // 结束整个进程树，确保关闭窗口后不残留后端子进程。
         require('node:child_process').spawnSync('taskkill', ['/pid', String(backend.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
       } else {
         backend.kill()

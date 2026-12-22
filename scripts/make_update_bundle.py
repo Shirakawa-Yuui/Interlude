@@ -15,7 +15,7 @@ COMPONENTS = {
     "shell": ["resources/app", "Interlude.exe", "resources/update-config.json"],
     "web": ["resources/web"],
     "templates": ["resources/templates"],
-    "backend": ["resources/backend/mujian-reader-server.exe"],
+    "backend": ["resources/backend"],
 }
 
 

@@ -102,9 +102,11 @@ open + validate + ATTACH。v2.1 起在共享库维护两类派生索引（工作
 按本机 3 部实际作品副本验证：reader-data 从 355.73 MiB 降到 141.97 MiB；
 81,913 句的 raw_context 重建全部一致。
 
-另外 Electron 启动后端时为每次运行创建 `InterludeData/tmp/backend-<pid>-*`
-作为该后端的 TEMP，退出时在结束进程树后清理整个目录，避免 PyInstaller
-`_MEI*` 每次启动残留约 27.3 MiB。旧版本留下的 `_MEI*` 目录仍需手动清理一次。
+后端采用 PyInstaller **onedir** 打包：`resources/backend/` 内含
+`mujian-reader-server.exe` 与 `_internal/` 运行库，每次启动不再解压约 27.3 MiB
+的 `_MEI*`。Electron 启动后端时仍为每次运行创建
+`InterludeData/tmp/backend-<pid>-*` 作为该后端的 TEMP，退出时结束进程树后清理。
+旧版本留下的 `_MEI*` 目录仍需手动清理一次。
 
 ## 切换与回退
 
