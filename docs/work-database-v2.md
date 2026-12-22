@@ -1,0 +1,138 @@
+# 数据库 v2：按作品拆分的重数据
+
+> 状态：`feature/db-v2` 本地开发分支，未推送、未发版；应用版本仍为 v1.0.7。
+> v2 默认不启用，需通过启动开关或运维脚本显式激活。
+
+## 布局
+
+```
+<data>/mujian.sqlite3                共享库
+<data>/library/<game_id>/work.sqlite3 每部作品的独立工作库
+```
+
+共享库保留：作品目录 `games`、轻量摘要 `game_catalog`、章节/路线/角色/别名、
+收藏、阅读进度、自定义场景、台词修改、搜索历史、导入缓存指纹、以及
+`line_directory(line_uid → game_id)` 行归属目录。
+
+工作库只包含重数据（`WORK_DB_SCHEMA_VERSION = 2`）：
+
+- `lines` 及其全部索引
+- `lines_fts`（FTS5 trigram；迁移时保持 rowid 与 `lines.id` 一致）
+- `speaker_stats`
+- `timeline_buckets`
+- `analysis_cache`
+
+工作库不创建 `games` 等共享表的空副本，也不声明跨库外键。打开工作库时把共享库
+`ATTACH DATABASE ... AS shared`，SQLite 对未限定 schema 的表名会回落到附加库，
+因此原有的 `lines JOIN characters/scenes/bookmarks` 等单作品查询几乎可以原样执行。
+
+## 路由
+
+`mujian.server.store.LibraryStore` 每次请求持有一个共享库连接，并延迟打开该
+请求访问到的工作库连接：
+
+- `store.shared`：共享库连接（轻量读、用户状态写入、全局搜索历史等）。
+- `store.for_game(game_id)`：v2 布局返回工作库连接；共享布局或未启用 v2 时直接
+  返回共享库连接（v1.0.7 行为不变）。
+- `store.line_owner(line_uid)` / `line_connection(line_uid)`：先查共享
+  `line_directory`，按行定位的接口（`/api/lines/{line_uid}`、台词编辑、审核、
+  收藏）据此选择作品连接。
+- `store.commit()` / `rollback()` / `close()`：统一管理本请求打开的所有连接。
+
+已切换到路由层的接口/模块：阅读窗口与章节、阅读器内搜索、全局搜索（逐作品
+FTS 后按 `game_id, gidx` 合并分页）、分析及缓存、角色与别名（同步刷新工作库
+FTS 的 speaker_search）、审核/还原、正文编辑/恢复、收藏与标签、自定义场景与
+场景栏、书签栏、作品详情/列表摘要、总览、导入/删除/章节删除与正文重导。
+
+## 轻量作品摘要
+
+`game_catalog` 新增 `dialogue_count`、`narration_count`、`review_count`、
+`top_speakers`，由 `refresh_game_catalog()` 在导入、审核、改正文、删章节时更新。
+v2 下 `/api/games` 与 `/api/overview` 直接批量读取 `game_catalog` 和共享库的
+收藏/场景计数，不再逐部打开工作库。旧数据库升级时，`init_db` 补列并把目录行
+标为 `exact=0`，由启动维护在后台重算；尚未精确的行仍安全回退到慢路径。
+
+## 切换与回退
+
+实现在 `mujian/server/work_database.py`：
+
+- `migrate_all_work_databases(db, library)`：逐部生成并校验工作库，不删除旧库。
+- `activate_work_databases(db, library)`：
+  1. 旧共享布局下从共享库强制重迁每部作品（因此回退后再次激活也会取回最新数据）；
+  2. 逐表校验行数（lines / FTS / speaker_stats / timeline_buckets /
+     analysis_cache）、FTS rowid 关联与完整性、quick_check；
+  3. 回填 `line_directory`，在同一共享库事务里清空共享重表并写入
+     `meta.storage_layout = work-v2`；
+  4. 任意一步失败都会回滚，不写布局标记，旧共享库保持原样。
+- `rollback_work_databases(db, library)`：把工作库里的最新重数据合并回共享库
+  （保留审核、正文修改、统计与缓存；共享 `lines.id` 会重新分配，`line_uid`
+  不变，FTS 按共享库当前数据重建），写回 `storage_layout = shared-v1`。
+  回退后工作库文件保留但不被路由使用，下次激活时从共享库重迁覆盖。
+- `remove_work_database(library_root, game_id)`：删除单部作品的工作库及 WAL/SHM。
+
+### 启停方式
+
+1. 启动时显式开关（`create_app` 的启动维护流程内执行）：
+
+   ```powershell
+   $env:MUJIAN_WORK_DB = "1"        # 迁移并启用 v2（已启用时为空操作）
+   $env:MUJIAN_WORK_DB = "rollback" # 回退到共享布局
+   ```
+
+   布局写入共享库 `meta.storage_layout`，之后不带开关重启仍保持当前布局。
+   不设置开关时保持已有布局不动；v1.0.7 的数据库默认仍是共享布局。
+   桌面版默认延迟启动，自动切换发生在前台窗口已可交互之后；真实的大型旧库
+   首次切换更推荐停掉应用后用下面的运维脚本，或在确认没有并发编辑时使用开关。
+
+2. 应用停止时使用运维脚本（`reader-data` 一般位于
+   `InterludeData/reader-data`）：
+
+   ```powershell
+   python -X utf8 scripts/work_database_admin.py status   --data-dir <reader-data>
+   python -X utf8 scripts/work_database_admin.py migrate  --data-dir <reader-data>
+   python -X utf8 scripts/work_database_admin.py activate --data-dir <reader-data>
+   python -X utf8 scripts/work_database_admin.py rollback --data-dir <reader-data>
+   ```
+
+   运行中的应用不要在外部直接执行 activate / rollback；用启动开关或先停应用。
+
+### 导入 / 删除同步
+
+- v2 下导入新作品会先 `create_empty_work_database`，再在作品连接上执行
+  `import_textpack`；共享库的 `games` 等通过附加库同一连接写入。
+- 启动重导（缓存指纹变化）、审核还原、章节删除都会更新当前工作库的
+  `lines`/FTS/统计/缓存，并同步 `line_directory`、`game_catalog`。
+- 删除作品会在关闭缓存连接后删除工作库与标准包副本；导出标准包时排除
+  `work.sqlite3*`。
+
+### 已知限制
+
+- 回退是“工作库 → 共享库”的合并，会重排共享 `lines.id`（`line_uid` 不变）。
+- 激活/回退需要独占写入窗口；不要在应用运行中交替切换。
+- 没有 `game_id` 的全局搜索必须逐部作品查询各自的 FTS，作品数量极大时仍有
+  开库开销（功能正确性已覆盖；未做大库搜索性能承诺）。
+- v1 原型阶段生成、复制了整份 SCHEMA 的旧 `work.sqlite3` 会被 `is_work_database`
+  判定为无效并在激活时强制重迁，不会遮蔽共享表。
+
+## 验证
+
+```powershell
+$env:PYTHONPATH = "$PWD\src"
+python -X utf8 -m unittest discover -s tests -p "test_*.py"
+```
+
+覆盖：旧迁移用例、激活行数校验/失败保护、v1 与 v2 下 34 个读接口快照逐字段
+等价、跨作品全局搜索分页/标签/自定义场景过滤、收藏/场景栏、角色与别名、
+审核批量与还原、正文改写与回退合并、v2 下导入新作品/删除章节/删除作品、
+启动开关与 v2 重导、导出不含工作库。
+
+10,000 部作品目录基准（Windows、Python 3.10.6、SQLite 3.37.2，TestClient）：
+
+```powershell
+python -X utf8 scripts/benchmark_work_database.py
+```
+
+一次实测（合成 10,000 部空作品 + 各自有效工作库）：
+create_app 约 99 ms；`/api/health` 约 12 ms；`/api/library/tree` 约 436 ms；
+`/api/library/rail/scenes` 约 51 ms；补齐轻量目录后 `/api/games` 约 1,096 ms、
+`/api/overview` 约 1,080 ms（此前逐部开工作库约 202 秒）。

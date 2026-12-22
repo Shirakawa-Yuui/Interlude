@@ -9,6 +9,8 @@ import json
 import sqlite3
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
+from .store import LibraryStore, WorkDatabaseUnavailable, game_conn, shared_conn
+
 
 def _chunks(values: Sequence[str], size: int = 500) -> Iterable[Sequence[str]]:
     for i in range(0, len(values), size):
@@ -46,59 +48,59 @@ def game_chapters(conn: sqlite3.Connection, game_id: str) -> Dict[str, Any]:
     return {"game_id": game_id, "items": [dict(r) for r in rows]}
 
 
-def _scene_bounds_bulk(conn: sqlite3.Connection, game_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
-    """批量计算自定义场景的起止范围，避免逐场景查库。"""
+def _scene_bounds_bulk(source: Any, game_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """批量计算自定义场景的起止范围，避免逐场景查库。
+
+    v2 下只有真正存在自定义场景的作品才需要打开工作库；没有自定义场景时
+    只查询共享库的 scenes / custom_scenes，不触碰任何 lines 表。
+    """
     out: Dict[str, Dict[str, Any]] = {}
     if not game_ids:
         return out
+    shared = shared_conn(source)
     marks = ",".join("?" for _ in game_ids)
-    scene_rows = conn.execute(
+    scene_rows = shared.execute(
         f"SELECT id, game_id, name, first_gidx, last_gidx FROM scenes WHERE game_id IN ({marks})", list(game_ids)
     ).fetchall()
     scene_meta = {r["id"]: dict(r) for r in scene_rows}
     custom = [
-        dict(r) for r in conn.execute(
+        dict(r) for r in shared.execute(
             f"SELECT * FROM custom_scenes WHERE game_id IN ({marks}) ORDER BY pinned DESC, updated_at DESC", list(game_ids)
         ).fetchall()
     ]
     if not custom:
         return out
     active_game_ids = sorted({str(sc.get("game_id")) for sc in custom})
-    marks = ",".join("?" for _ in active_game_ids)
-    needed = set()
+    needed_by_game: Dict[str, set] = {}
     for sc in custom:
-        needed.add(sc["start_line_uid"])
+        gid = str(sc["game_id"])
+        needed_by_game.setdefault(gid, set()).add(sc["start_line_uid"])
         if sc.get("end_line_uid"):
-            needed.add(sc["end_line_uid"])
+            needed_by_game[gid].add(sc["end_line_uid"])
     line_map: Dict[str, Dict[str, Any]] = {}
-    for chunk in _chunks(list(needed)):
-        if not chunk:
-            continue
-        lm = ",".join("?" for _ in chunk)
+    max_scene: Dict[str, int] = {}
+    max_game: Dict[str, int] = {}
+    total_game: Dict[str, int] = {}
+    for gid in active_game_ids:
+        conn = game_conn(source, gid)
+        for chunk in _chunks(sorted(needed_by_game.get(gid, ()))):
+            if not chunk:
+                continue
+            lm = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"SELECT line_uid, game_id, scene_id, gidx FROM lines WHERE game_id=? AND line_uid IN ({lm})",
+                [gid, *chunk],
+            ).fetchall():
+                line_map[r["line_uid"]] = dict(r)
         for r in conn.execute(
-            f"SELECT line_uid, game_id, scene_id, gidx FROM lines WHERE line_uid IN ({lm})", list(chunk)
+            "SELECT scene_id, MAX(gidx) AS m FROM lines WHERE game_id=? GROUP BY scene_id", (gid,)
         ).fetchall():
-            line_map[r["line_uid"]] = dict(r)
-    max_scene = {
-        r["scene_id"]: int(r["m"])
-        for r in conn.execute(
-            f"SELECT scene_id, MAX(gidx) AS m FROM lines WHERE game_id IN ({marks}) GROUP BY scene_id", list(active_game_ids)
-        ).fetchall()
-        if r["m"] is not None
-    }
-    max_game = {
-        r["game_id"]: int(r["m"])
-        for r in conn.execute(
-            f"SELECT game_id, MAX(gidx) AS m FROM lines WHERE game_id IN ({marks}) GROUP BY game_id", list(active_game_ids)
-        ).fetchall()
-        if r["m"] is not None
-    }
-    total_game = {
-        r["game_id"]: int(r["n"])
-        for r in conn.execute(
-            f"SELECT game_id, COUNT(*) AS n FROM lines WHERE game_id IN ({marks}) GROUP BY game_id", list(active_game_ids)
-        ).fetchall()
-    }
+            if r["m"] is not None:
+                max_scene[r["scene_id"]] = int(r["m"])
+        row = conn.execute("SELECT MAX(gidx) AS m FROM lines WHERE game_id=?", (gid,)).fetchone()
+        if row and row["m"] is not None:
+            max_game[gid] = int(row["m"])
+        total_game[gid] = int(conn.execute("SELECT COUNT(*) AS n FROM lines WHERE game_id=?", (gid,)).fetchone()["n"])
     for sc in custom:
         d = dict(sc)
         gid = str(d["game_id"])
@@ -207,12 +209,13 @@ def find_scene_overlap(conn: sqlite3.Connection, game_id: str, start_gidx: int, 
     return None
 
 
-def cleanup_overlapping_scenes(conn: sqlite3.Connection) -> int:
+def cleanup_overlapping_scenes(source: Any) -> int:
     """清理旧数据：按创建时间保留最早的有效场景；与已保留场景相交的旧场景直接删除。"""
-    games = [str(r["id"]) for r in conn.execute("SELECT id FROM games").fetchall()]
+    shared = shared_conn(source)
+    games = [str(r["id"]) for r in shared.execute("SELECT id FROM games").fetchall()]
     if not games:
         return 0
-    bounds = _scene_bounds_bulk(conn, games)
+    bounds = _scene_bounds_bulk(source, games)
     by_game: Dict[str, List[Dict[str, Any]]] = {}
     for sc in bounds.values():
         by_game.setdefault(str(sc["game_id"]), []).append(sc)
@@ -225,7 +228,7 @@ def cleanup_overlapping_scenes(conn: sqlite3.Connection) -> int:
                 continue
             a, b = int(sc["start_gidx"]), int(sc["end_gidx"])
             if any(a <= kb and b >= ka for ka, kb in kept):
-                conn.execute("DELETE FROM custom_scenes WHERE id=?", (sc["id"],))
+                shared.execute("DELETE FROM custom_scenes WHERE id=?", (sc["id"],))
                 removed += 1
             else:
                 kept.append((a, b))
@@ -244,15 +247,16 @@ def _jload(value: Any, default: Any) -> Any:
 
 
 def rail_scenes(
-    conn: sqlite3.Connection,
+    source: Any,
     *,
     q: str = "",
     sort: str = "work",
     limit: int = 40,
     offset: int = 0,
 ) -> Dict[str, Any]:
-    games = {r["id"]: r["display_name"] for r in conn.execute("SELECT id, display_name FROM games").fetchall()}
-    rows = list(_scene_bounds_bulk(conn, list(games)).values())
+    shared = shared_conn(source)
+    games = {r["id"]: r["display_name"] for r in shared.execute("SELECT id, display_name FROM games").fetchall()}
+    rows = list(_scene_bounds_bulk(source, list(games)).values())
     needle = (q or "").strip().casefold()
     if needle:
         rows = [
@@ -300,13 +304,16 @@ def rail_scenes(
 
 
 def rail_bookmarks(
-    conn: sqlite3.Connection,
+    source: Any,
     *,
     q: str = "",
     sort: str = "work",
     limit: int = 40,
     offset: int = 0,
 ) -> Dict[str, Any]:
+    if isinstance(source, LibraryStore) and source.work_enabled:
+        return _rail_bookmarks_v2(source, q=q, sort=sort, limit=limit, offset=offset)
+    conn = shared_conn(source)
     where = ""
     params: List[Any] = []
     if (q or "").strip():
@@ -355,6 +362,97 @@ def rail_bookmarks(
     items = []
     for r in rows:
         d = dict(r)
+        line = line_map.get(d["line_uid"])
+        items.append({
+            "id": d["id"], "game_id": d["game_id"], "line_uid": d["line_uid"], "folder": d["folder"],
+            "note": d.get("note") or "", "tags": _jload(d.get("tags"), []),
+            "fallback": _jload(d.get("fallback"), None),
+            "anchor_status": "pending" if not line else (d.get("anchor_status") or "ok"),
+            "pinned": bool(d.get("pinned")),
+            "created_at": d["created_at"], "updated_at": d["updated_at"], "line": line,
+            "member_scenes": [],
+        })
+    return {"items": items, "total": total, "offset": start, "limit": lim, "has_more": start + len(items) < total}
+
+
+def _rail_bookmarks_v2(
+    store: LibraryStore,
+    *,
+    q: str = "",
+    sort: str = "work",
+    limit: int = 40,
+    offset: int = 0,
+) -> Dict[str, Any]:
+    """v2 收藏栏：书签在共享库，正文按 game_id 分组回各作品工作库读取。"""
+    shared = store.shared
+    game_names = {str(r["id"]): str(r["display_name"] or "") for r in shared.execute("SELECT id, display_name FROM games").fetchall()}
+    rows = [dict(r) for r in shared.execute("SELECT * FROM bookmarks").fetchall()]
+    by_game: Dict[str, List[Dict[str, Any]]] = {}
+    for b in rows:
+        by_game.setdefault(str(b["game_id"]), []).append(b)
+    line_map: Dict[str, Dict[str, Any]] = {}
+    for gid, items in by_game.items():
+        try:
+            conn = store.for_game(gid)
+        except WorkDatabaseUnavailable:
+            continue
+        uids = list({b["line_uid"] for b in items})
+        for chunk in _chunks(uids):
+            marks = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"""SELECT l.line_uid, l.game_id, l.scene_id, l.gidx, l.text, l.kind, l.raw_speaker,
+                           l.speaker_id, c.canonical_name, c.custom_name, c.color, s.name AS scene_name, g.display_name AS game_name
+                    FROM lines l
+                    LEFT JOIN characters c ON c.game_id=l.game_id AND c.id=l.speaker_id
+                    LEFT JOIN scenes s ON s.id=l.scene_id
+                    LEFT JOIN games g ON g.id=l.game_id
+                    WHERE l.line_uid IN ({marks})""",
+                list(chunk),
+            ).fetchall():
+                label = r["custom_name"] or r["canonical_name"] or r["raw_speaker"] or ""
+                line_map[r["line_uid"]] = {
+                    "line_uid": r["line_uid"], "game_id": r["game_id"], "scene_id": r["scene_id"], "gidx": r["gidx"],
+                    "text": r["text"], "kind": r["kind"], "speaker_label": label, "scene_name": r["scene_name"],
+                    "game_name": r["game_name"], "speaker": {"id": r["speaker_id"], "name": label, "color": r["color"] or "#7c8b82"},
+                }
+
+    def line_text(b: Dict[str, Any]) -> str:
+        ln = line_map.get(b["line_uid"])
+        return str(ln["text"]) if ln else ""
+
+    def name_text(b: Dict[str, Any]) -> str:
+        return line_text(b) if b["line_uid"] in line_map else str(b.get("fallback") or "")
+
+    needle = (q or "").strip().casefold()
+    if needle:
+        rows = [
+            b for b in rows
+            if needle in " ".join([
+                line_text(b), str(b.get("fallback") or ""), str(b.get("note") or ""),
+                str(b.get("folder") or ""), str(b.get("tags") or ""),
+            ]).casefold()
+        ]
+    # 稳定排序从次要键到主要键依次进行，结果与旧 SQL 的 ORDER BY 一致。
+    rows.sort(key=lambda b: str(b["id"]))
+    if sort == "name-desc":
+        rows.sort(key=lambda b: name_text(b).casefold(), reverse=True)
+    elif sort == "name-asc":
+        rows.sort(key=lambda b: name_text(b).casefold())
+    elif sort == "updated-desc":
+        rows.sort(key=lambda b: str(b.get("updated_at") or ""), reverse=True)
+    elif sort == "created-desc":
+        rows.sort(key=lambda b: str(b.get("created_at") or ""), reverse=True)
+    else:
+        rows.sort(key=lambda b: str(b.get("created_at") or ""), reverse=True)
+        rows.sort(key=lambda b: game_names.get(str(b.get("game_id")), "").casefold())
+    rows.sort(key=lambda b: 1 if b.get("pinned") else 0, reverse=True)
+
+    total = len(rows)
+    start = max(0, offset)
+    lim = max(1, min(100, limit))
+    items = []
+    for b in rows[start:start + lim]:
+        d = dict(b)
         line = line_map.get(d["line_uid"])
         items.append({
             "id": d["id"], "game_id": d["game_id"], "line_uid": d["line_uid"], "folder": d["folder"],

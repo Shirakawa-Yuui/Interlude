@@ -14,6 +14,8 @@ from .character_meta import assign_default_colors
 from .db import utcnow
 from .game_catalog import refresh_game_catalog
 from ..normalization import count_chars, count_sentences
+from .store import LibraryStore, shared_conn
+from .work_database import create_empty_work_database, is_work_database, work_database_path
 
 IMPORT_CACHE_VERSION = "interlude-import-stat-v1"
 
@@ -184,7 +186,7 @@ def _check_line(conn: sqlite3.Connection, game_id: str, uid: Optional[str]) -> O
     return dict(row) if row else None
 
 
-def rebind_user_anchors(conn: sqlite3.Connection, game_id: Optional[str] = None) -> Dict[str, Any]:
+def _rebind_user_anchors_conn(conn: sqlite3.Connection, game_id: Optional[str] = None) -> Dict[str, Any]:
     """Try to restore bookmark and custom scene anchors; never delete the definition."""
     report: Dict[str, Any] = {
         "bookmarks_ok": 0, "bookmarks_rebound": 0, "bookmarks_pending": 0,
@@ -263,6 +265,36 @@ def rebind_user_anchors(conn: sqlite3.Connection, game_id: Optional[str] = None)
         else:
             report["scenes_ok"] += 1
     return report
+
+
+def _empty_rebind_report() -> Dict[str, Any]:
+    return {
+        "bookmarks_ok": 0, "bookmarks_rebound": 0, "bookmarks_pending": 0,
+        "scenes_ok": 0, "scenes_rebound": 0, "scenes_pending": 0, "scenes_invalid": 0,
+        "details": [],
+    }
+
+
+def rebind_user_anchors(source: Any, game_id: Optional[str] = None) -> Dict[str, Any]:
+    """恢复书签/自定义场景锚点。v2 下按作品打开工作库，共享布局沿用旧连接。"""
+    if not isinstance(source, LibraryStore):
+        return _rebind_user_anchors_conn(source, game_id)
+    if game_id:
+        report = _rebind_user_anchors_conn(source.for_game(game_id), game_id)
+        source.commit()
+        return report
+    combined = _empty_rebind_report()
+    for gid in source.game_ids():
+        part = _rebind_user_anchors_conn(source.for_game(gid), gid)
+        # 每个工作库连接都可能通过附加共享库写入 anchor_status；逐部提交，
+        # 否则下一部作品或共享连接写 meta 时会撞上同进程的写锁。
+        source.commit()
+        for key, value in part.items():
+            if key == "details":
+                combined["details"].extend(value)
+            else:
+                combined[key] += int(value)
+    return combined
 
 
 def _apply_overrides(conn: sqlite3.Connection, game_id: str) -> int:
@@ -362,6 +394,7 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
     if old_ids:
         conn.executemany("DELETE FROM lines_fts WHERE rowid=?", [(i,) for i in old_ids])
     conn.execute("DELETE FROM lines WHERE game_id=?", (game_id,))
+    conn.execute("DELETE FROM line_directory WHERE game_id=?", (game_id,))
     conn.execute("DELETE FROM routes WHERE game_id=?", (game_id,))
     conn.execute("DELETE FROM scenes WHERE game_id=?", (game_id,))
 
@@ -479,6 +512,10 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
     rebind = rebind_user_anchors(conn, game_id)
     mark_package_imported(conn, p, game_id)
     refresh_game_catalog(conn, game_id)
+    conn.execute(
+        "INSERT OR IGNORE INTO line_directory(line_uid,game_id) SELECT line_uid,game_id FROM lines WHERE game_id=?",
+        (game_id,),
+    )
     return {
         "game_id": game_id,
         "display_name": display_name,
@@ -491,7 +528,10 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
     }
 
 
-def import_all_packages(conn: sqlite3.Connection, dist_dir: Path | str) -> Dict[str, Any]:
+def import_all_packages(source: Any, dist_dir: Path | str) -> Dict[str, Any]:
+    store = source if isinstance(source, LibraryStore) else None
+    work_mode = bool(store is not None and store.work_enabled)
+    conn = shared_conn(source)
     root = Path(dist_dir).expanduser().resolve()
     imported: List[Dict[str, Any]] = []
     errors: List[Dict[str, str]] = []
@@ -513,7 +553,16 @@ def import_all_packages(conn: sqlite3.Connection, dist_dir: Path | str) -> Dict[
                 if stored is None or not stored.startswith(IMPORT_CACHE_VERSION + ":"):
                     # 升级自旧缓存格式/无缓存：库里已有该作品说明 DB 已是最新，直接采纳轻量缓存。
                     row = conn.execute("SELECT 1 FROM games WHERE id=?", (gid,)).fetchone()
-                    line_count = conn.execute("SELECT COUNT(*) FROM lines WHERE game_id=?", (gid,)).fetchone()[0] if row else 0
+                    line_count = 0
+                    if row:
+                        if work_mode:
+                            target = work_database_path(store.library_root, gid)
+                            if is_work_database(target):
+                                line_count = int(store.for_game(gid).execute(
+                                    "SELECT COUNT(*) FROM lines WHERE game_id=?", (gid,)
+                                ).fetchone()[0])
+                        else:
+                            line_count = int(conn.execute("SELECT COUNT(*) FROM lines WHERE game_id=?", (gid,)).fetchone()[0])
                     if row and line_count > 0:
                         conn.execute(
                             "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -522,15 +571,22 @@ def import_all_packages(conn: sqlite3.Connection, dist_dir: Path | str) -> Dict[
                         conn.commit()
                         skipped.append(gid)
                         continue
-            imported.append(import_textpack(conn, c))
-            conn.commit()
+            if work_mode:
+                target = work_database_path(store.library_root, gid)
+                if not is_work_database(target):
+                    create_empty_work_database(store.library_root, gid)
+                imported.append(import_textpack(store.for_game(gid), c))
+                store.commit()
+            else:
+                imported.append(import_textpack(conn, c))
+                conn.commit()
         except Exception as exc:
-            conn.rollback()
+            if work_mode:
+                source.rollback()
+            else:
+                conn.rollback()
             errors.append({"package": str(c), "error": str(exc)})
-    combined = rebind_user_anchors(conn) if (imported or errors) else {
-        "bookmarks_ok": 0, "bookmarks_rebound": 0, "bookmarks_pending": 0,
-        "scenes_ok": 0, "scenes_rebound": 0, "scenes_pending": 0, "scenes_invalid": 0, "details": [],
-    }
+    combined = rebind_user_anchors(source) if (imported or errors) else _empty_rebind_report()
     combined["imported"] = [{k: v for k, v in item.items() if k != "rebind"} for item in imported]
     combined["skipped"] = skipped
     combined["errors"] = errors
@@ -539,5 +595,8 @@ def import_all_packages(conn: sqlite3.Connection, dist_dir: Path | str) -> Dict[
         "INSERT INTO meta(key,value) VALUES('last_rebind_report',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (json.dumps(combined, ensure_ascii=False),),
     )
-    conn.commit()
+    if work_mode:
+        source.commit()
+    else:
+        conn.commit()
     return combined

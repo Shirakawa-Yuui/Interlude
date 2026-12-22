@@ -33,9 +33,22 @@ CREATE TABLE IF NOT EXISTS game_catalog (
     char_count INTEGER NOT NULL DEFAULT 0,
     chapter_count INTEGER NOT NULL DEFAULT 0,
     character_count INTEGER NOT NULL DEFAULT 0,
+    dialogue_count INTEGER NOT NULL DEFAULT 0,
+    narration_count INTEGER NOT NULL DEFAULT 0,
+    review_count INTEGER NOT NULL DEFAULT 0,
+    top_speakers TEXT NOT NULL DEFAULT '[]',
     exact INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT
 );
+
+-- 数据库 v2：全局唯一的 line_uid 不再由共享库的 lines 表保证，改由这张轻量目录表
+-- 记录每句台词属于哪部作品，供 /api/lines/{line_uid} 等按行定位的接口路由到工作库。
+-- 它只保存两个短标识，不保存正文，也不参与全文检索。
+CREATE TABLE IF NOT EXISTS line_directory (
+    line_uid TEXT PRIMARY KEY,
+    game_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_line_directory_game ON line_directory(game_id);
 
 CREATE TABLE IF NOT EXISTS routes (
     id TEXT PRIMARY KEY,
@@ -295,6 +308,21 @@ def init_db(db_path: Path | str) -> None:
         game_cols = {r[1] for r in conn.execute("PRAGMA table_info(games)").fetchall()}
         if "is_pinned" not in game_cols:
             conn.execute("ALTER TABLE games ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
+        # v2 的轻量作品摘要：让 /api/games、/api/overview 不再逐部打开工作库。
+        # 旧目录行没有这些列，补列后标记为近似值，交给后台维护重新统计。
+        catalog_cols = {r[1] for r in conn.execute("PRAGMA table_info(game_catalog)").fetchall()}
+        catalog_upgraded = False
+        for column, ddl in (
+            ("dialogue_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("narration_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("review_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("top_speakers", "TEXT NOT NULL DEFAULT '[]'"),
+        ):
+            if column not in catalog_cols:
+                conn.execute(f"ALTER TABLE game_catalog ADD COLUMN {column} {ddl}")
+                catalog_upgraded = True
+        if catalog_upgraded:
+            conn.execute("UPDATE game_catalog SET exact=0")
         scene_cols2 = {r[1] for r in conn.execute("PRAGMA table_info(scenes)").fetchall()}
         if "is_pinned" not in scene_cols2:
             conn.execute("ALTER TABLE scenes ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")

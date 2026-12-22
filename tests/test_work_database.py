@@ -6,7 +6,12 @@ import tempfile
 import unittest
 
 from mujian.server.db import connect, init_db, utcnow
-from mujian.server.work_database import is_work_database, migrate_game_work_database, work_database_path
+from mujian.server.work_database import (
+    WORK_DB_SCHEMA_VERSION,
+    is_work_database,
+    migrate_game_work_database,
+    work_database_path,
+)
 
 
 class WorkDatabaseTests(unittest.TestCase):
@@ -41,9 +46,18 @@ class WorkDatabaseTests(unittest.TestCase):
             work = sqlite3.connect(target)
             try:
                 self.assertEqual(work.execute("SELECT text FROM lines").fetchone()[0], "测试台词文本")
-                # 收藏与台词修改属于共享库的用户状态，不复制到工作库。
-                self.assertEqual(work.execute("SELECT COUNT(*) FROM bookmarks").fetchone()[0], 0)
-                self.assertEqual(work.execute("SELECT COUNT(*) FROM line_overrides").fetchone()[0], 0)
+                # 工作库只含重表；收藏、台词修改等共享表不复制，也不由空表遮蔽附加的共享库。
+                tables = {r[0] for r in work.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                self.assertIn("lines", tables)
+                self.assertIn("lines_fts", tables)
+                self.assertIn("speaker_stats", tables)
+                self.assertIn("timeline_buckets", tables)
+                self.assertIn("analysis_cache", tables)
+                self.assertNotIn("bookmarks", tables)
+                self.assertNotIn("line_overrides", tables)
+                self.assertNotIn("characters", tables)
+                self.assertNotIn("meta", tables)
+                self.assertEqual(work.execute("PRAGMA user_version").fetchone()[0], WORK_DB_SCHEMA_VERSION)
                 self.assertEqual(work.execute("SELECT COUNT(*) FROM lines_fts WHERE lines_fts MATCH ?", ('"测试台词"',)).fetchone()[0], 1)
             finally:
                 work.close()

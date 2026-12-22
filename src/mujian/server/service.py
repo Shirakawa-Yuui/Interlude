@@ -14,6 +14,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from .analytics import ScopeError, compute_speaker_stats, resolve_scope
 from .db import utcnow
 from .importer import fallback_for_line
+from .store import LibraryStore, game_conn, shared_conn
 
 
 def jload(value: Any, default: Any) -> Any:
@@ -180,11 +181,12 @@ def get_aliases(conn: sqlite3.Connection, game_id: str, character_ids: Optional[
 
 
 def game_characters(
-    conn: sqlite3.Connection,
+    source: Any,
     game_id: str,
     include_special: bool = True,
     stats: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
+    conn = game_conn(source, game_id)
     rows = conn.execute(
         "SELECT * FROM characters WHERE game_id=? ORDER BY is_builtin ASC, is_protagonist DESC, line_count DESC, canonical_name ASC",
         (game_id,),
@@ -239,8 +241,9 @@ def game_characters(
     return pinned + rest
 
 
-def single_character(conn: sqlite3.Connection, game_id: str, character_id: str) -> Optional[Dict[str, Any]]:
+def single_character(source: Any, game_id: str, character_id: str) -> Optional[Dict[str, Any]]:
     """只装配一个角色；昵称 / 备注 / 颜色 / 置顶更新用它，避免重算整部作品人物列表。"""
+    conn = game_conn(source, game_id)
     r = conn.execute("SELECT * FROM characters WHERE game_id=? AND id=?", (game_id, character_id)).fetchone()
     if not r:
         return None
@@ -280,8 +283,84 @@ def single_character(conn: sqlite3.Connection, game_id: str, character_id: str) 
     }
 
 
-def _game_summary(conn: sqlite3.Connection, row: Any) -> Dict[str, Any]:
+def _summary_from_catalog(
+    source: Any,
+    row: Any,
+    cat: Any,
+    *,
+    bookmark_count: Optional[int] = None,
+    custom_scene_count: Optional[int] = None,
+    progress_row: Any = None,
+) -> Dict[str, Any]:
+    """v2 的轻量作品摘要：计数来自共享 game_catalog，不打开工作库。
+
+    只有确实存在阅读进度的作品才需要打开一次工作库取进度锚点的预览。
+    """
     gid = str(row["id"])
+    shared = shared_conn(source)
+    if bookmark_count is None:
+        bookmark_count = int(shared.execute("SELECT COUNT(*) FROM bookmarks WHERE game_id=?", (gid,)).fetchone()[0])
+    if custom_scene_count is None:
+        custom_scene_count = int(shared.execute("SELECT COUNT(*) FROM custom_scenes WHERE game_id=?", (gid,)).fetchone()[0])
+    if progress_row is None:
+        progress_row = shared.execute("SELECT * FROM reading_progress WHERE game_id=?", (gid,)).fetchone()
+    total_lines = int(cat["line_count"])
+    progress = None
+    if progress_row:
+        conn = game_conn(source, gid)
+        pl = conn.execute(
+            "SELECT l.*, c.canonical_name, c.custom_name, c.color FROM lines l "
+            "LEFT JOIN characters c ON c.game_id=l.game_id AND c.id=l.speaker_id WHERE l.line_uid=?",
+            (progress_row["line_uid"],),
+        ).fetchone()
+        if pl:
+            progress = {
+                "line_uid": progress_row["line_uid"],
+                "updated_at": progress_row["updated_at"],
+                "gidx": int(pl["gidx"]),
+                "percent": round((int(pl["gidx"]) + 1) / max(1, total_lines) * 100, 1),
+                "preview": str(pl["text"])[:64],
+                "scene_id": pl["scene_id"],
+                "scene_name": (conn.execute("SELECT name FROM scenes WHERE id=?", (pl["scene_id"],)).fetchone() or {"name": ""})["name"],
+            }
+        else:
+            progress = {"line_uid": progress_row["line_uid"], "updated_at": progress_row["updated_at"], "gidx": None, "percent": 0.0, "preview": "", "scene_id": None}
+    return {
+        "id": gid,
+        "display_name": row["display_name"],
+        "slug": row["slug"],
+        "dir_path": row["dir_path"],
+        "developer": row["developer"],
+        "aliases": jload(row["aliases"], []),
+        "protagonist_id": row["protagonist_id"],
+        "protagonist_name": row["protagonist_name"],
+        "line_count": total_lines,
+        "char_count": int(cat["char_count"]),
+        "dialogue_lines": int(cat["dialogue_count"]),
+        "narration_lines": int(cat["narration_count"]),
+        "character_count": int(cat["character_count"]),
+        "scene_count": int(cat["chapter_count"]),
+        "bookmark_count": int(bookmark_count),
+        "custom_scene_count": int(custom_scene_count),
+        "review_lines": int(cat["review_count"]),
+        "quality": jload(row["manifest_json"], {}).get("quality") or {},
+        "progress": progress,
+        "top_speakers": jload(cat["top_speakers"], []),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "imported_at": row["imported_at"],
+    }
+
+
+def _game_summary(source: Any, row: Any) -> Dict[str, Any]:
+    gid = str(row["id"])
+    if isinstance(source, LibraryStore) and source.work_enabled:
+        cat = source.shared.execute("SELECT * FROM game_catalog WHERE game_id=?", (gid,)).fetchone()
+        if cat is not None and int(cat["exact"] or 0) == 1:
+            return _summary_from_catalog(source, row, cat)
+    # 整部作品的统计都在它自己的工作库连接上完成；共享库的章节/角色/收藏
+    # 通过 ATTACH 的 shared schema 解析。旧布局下这里就是共享库连接。
+    conn = game_conn(source, gid)
     total_lines = int(conn.execute("SELECT COUNT(*) FROM lines WHERE game_id=?", (gid,)).fetchone()[0])
     total_chars = int(conn.execute("SELECT COALESCE(SUM(char_count),0) FROM lines WHERE game_id=?", (gid,)).fetchone()[0])
     dialogue = int(conn.execute("SELECT COUNT(*) FROM lines WHERE game_id=? AND kind='dialogue'", (gid,)).fetchone()[0])
@@ -347,15 +426,37 @@ def _game_summary(conn: sqlite3.Connection, row: Any) -> Dict[str, Any]:
     }
 
 
-def get_games(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    return [_game_summary(conn, r) for r in conn.execute("SELECT * FROM games ORDER BY updated_at DESC").fetchall()]
+def get_games(source: Any) -> List[Dict[str, Any]]:
+    shared = shared_conn(source)
+    rows = shared.execute("SELECT * FROM games ORDER BY updated_at DESC").fetchall()
+    if not (isinstance(source, LibraryStore) and source.work_enabled):
+        return [_game_summary(source, r) for r in rows]
+    # v2：批量预取目录摘要与其他轻量计数，避免 10,000 部作品时逐部开库。
+    cats = {str(r["game_id"]): r for r in shared.execute("SELECT * FROM game_catalog").fetchall()}
+    bm_counts = {str(r[0]): int(r[1]) for r in shared.execute("SELECT game_id, COUNT(*) FROM bookmarks GROUP BY game_id").fetchall()}
+    cs_counts = {str(r[0]): int(r[1]) for r in shared.execute("SELECT game_id, COUNT(*) FROM custom_scenes GROUP BY game_id").fetchall()}
+    progs = {str(r["game_id"]): r for r in shared.execute("SELECT * FROM reading_progress").fetchall()}
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        gid = str(r["id"])
+        cat = cats.get(gid)
+        if cat is not None and int(cat["exact"] or 0) == 1:
+            out.append(_summary_from_catalog(
+                source, r, cat, bookmark_count=bm_counts.get(gid, 0),
+                custom_scene_count=cs_counts.get(gid, 0), progress_row=progs.get(gid),
+            ))
+        else:
+            # 还没有精确目录行（刚升级、后台尚未刷新）时回退到慢路径，保证数值正确。
+            out.append(_game_summary(source, r))
+    return out
 
 
-def get_game_detail(conn: sqlite3.Connection, game_id: str) -> Optional[Dict[str, Any]]:
-    row = conn.execute("SELECT * FROM games WHERE id=?", (game_id,)).fetchone()
+def get_game_detail(source: Any, game_id: str) -> Optional[Dict[str, Any]]:
+    shared = shared_conn(source)
+    row = shared.execute("SELECT * FROM games WHERE id=?", (game_id,)).fetchone()
     if not row:
         return None
-    summary = _game_summary(conn, row)
+    summary = _game_summary(source, row)
     manifest = jload(row["manifest_json"], {})
     summary["quality"] = manifest.get("quality") or {}
     summary["layout"] = manifest.get("layout") or {}
@@ -363,15 +464,16 @@ def get_game_detail(conn: sqlite3.Connection, game_id: str) -> Optional[Dict[str
     summary["manifest_counts"] = manifest.get("counts") or {}
     summary["warnings"] = manifest.get("warnings") or []
     summary["source_dir"] = row["source_dir"]
-    summary["scenes"] = [dict(r) for r in conn.execute("SELECT * FROM scenes WHERE game_id=? ORDER BY ord", (game_id,)).fetchall()]
-    summary["routes"] = [dict(r) for r in conn.execute("SELECT * FROM routes WHERE game_id=? ORDER BY ord", (game_id,)).fetchall()]
+    summary["scenes"] = [dict(r) for r in shared.execute("SELECT * FROM scenes WHERE game_id=? ORDER BY ord", (game_id,)).fetchall()]
+    summary["routes"] = [dict(r) for r in shared.execute("SELECT * FROM routes WHERE game_id=? ORDER BY ord", (game_id,)).fetchall()]
     summary["has_report"] = bool(row["source_dir"] and __import__("pathlib").Path(row["source_dir"], "report.html").exists())
     return summary
 
 
-def _custom_bounds(conn: sqlite3.Connection, scene: Any) -> Optional[Tuple[int, int]]:
+def _custom_bounds(source: Any, scene: Any) -> Optional[Tuple[int, int]]:
     d = dict(scene)
     gid = str(d["game_id"])
+    conn = game_conn(source, gid)
     start = conn.execute("SELECT gidx, scene_id, game_id FROM lines WHERE line_uid=? AND game_id=?", (d["start_line_uid"], gid)).fetchone()
     if not start:
         return None
@@ -388,9 +490,10 @@ def _custom_bounds(conn: sqlite3.Connection, scene: Any) -> Optional[Tuple[int, 
     return (sg, int(row["m"])) if row and row["m"] is not None else None
 
 
-def custom_scene_public(conn: sqlite3.Connection, row: Any) -> Dict[str, Any]:
+def custom_scene_public(source: Any, row: Any) -> Dict[str, Any]:
     d = dict(row)
     gid = str(d["game_id"])
+    conn = game_conn(source, gid)
     chars = _lookup_chars(conn, [gid])
     scenes = _lookup_scenes(conn, [gid])
     games = _lookup_games(conn, [gid])
@@ -488,27 +591,30 @@ def custom_scene_public(conn: sqlite3.Connection, row: Any) -> Dict[str, Any]:
     return base
 
 
-def get_custom_scenes(conn: sqlite3.Connection, game_id: Optional[str] = None) -> List[Dict[str, Any]]:
+def get_custom_scenes(source: Any, game_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    shared = shared_conn(source)
     if game_id:
-        rows = conn.execute(
+        rows = shared.execute(
             "SELECT * FROM custom_scenes WHERE game_id=? ORDER BY pinned DESC, updated_at DESC", (game_id,)
         ).fetchall()
     else:
-        rows = conn.execute(
+        rows = shared.execute(
             "SELECT * FROM custom_scenes ORDER BY pinned DESC, updated_at DESC"
         ).fetchall()
-    return [custom_scene_public(conn, r) for r in rows]
+    return [custom_scene_public(source, r) for r in rows]
 
 
-def get_bookmarks(conn: sqlite3.Connection, folder: Optional[str] = None, tag: Optional[str] = None, q: Optional[str] = None) -> Dict[str, Any]:
-    rows = conn.execute("SELECT * FROM bookmarks ORDER BY created_at DESC").fetchall()
-    all_scenes = conn.execute("SELECT * FROM custom_scenes").fetchall()
+def get_bookmarks(source: Any, folder: Optional[str] = None, tag: Optional[str] = None, q: Optional[str] = None) -> Dict[str, Any]:
+    shared = shared_conn(source)
+    rows = shared.execute("SELECT * FROM bookmarks ORDER BY created_at DESC").fetchall()
+    all_scenes = shared.execute("SELECT * FROM custom_scenes").fetchall()
     bounds_cache: Dict[str, Optional[Tuple[int, int]]] = {}
     items: List[Dict[str, Any]] = []
     folder_counts: Dict[str, int] = {}
     tag_counts: Dict[str, int] = {}
     for bm in rows:
         d = dict(bm)
+        conn = game_conn(source, str(d["game_id"]))
         tags = jload(d.get("tags"), [])
         folder_counts[d["folder"]] = folder_counts.get(d["folder"], 0) + 1
         for t in tags:
@@ -565,8 +671,8 @@ def get_bookmarks(conn: sqlite3.Connection, folder: Optional[str] = None, tag: O
     }
 
 
-def export_bookmarks(conn: sqlite3.Connection, fmt: str, folder: Optional[str] = None, tag: Optional[str] = None) -> Tuple[str, str, str]:
-    data = get_bookmarks(conn, folder=folder, tag=tag)
+def export_bookmarks(source: Any, fmt: str, folder: Optional[str] = None, tag: Optional[str] = None) -> Tuple[str, str, str]:
+    data = get_bookmarks(source, folder=folder, tag=tag)
     items = data["items"]
     fmt = (fmt or "md").lower()
     if fmt in ("md", "markdown"):
@@ -616,10 +722,12 @@ def export_bookmarks(conn: sqlite3.Connection, fmt: str, folder: Optional[str] =
     raise ValueError("不支持的导出格式")
 
 
-def _scene_export_rows(conn: sqlite3.Connection, scene_id: str, fmt: str) -> Tuple[str, str, str]:
-    row = conn.execute("SELECT * FROM custom_scenes WHERE id=?", (scene_id,)).fetchone()
+def _scene_export_rows(source: Any, scene_id: str, fmt: str) -> Tuple[str, str, str]:
+    shared = shared_conn(source)
+    row = shared.execute("SELECT * FROM custom_scenes WHERE id=?", (scene_id,)).fetchone()
     if not row:
         raise LookupError("场景不存在")
+    conn = game_conn(source, str(row["game_id"]))
     scope = resolve_scope(conn, str(row["game_id"]), "custom_scene", scene_id)
     lines = fetch_lines_public(conn, scope.lines)
     name = str(row["name"])
@@ -712,7 +820,35 @@ def _fuzzy_like_pattern(query: str) -> str:
     return "%" + "%".join(parts) + "%"
 
 
-def search_lines(
+def _search_filters(
+    game_id: Optional[str], speaker_id: Optional[str], scene_id: Optional[str], route_id: Optional[str],
+    custom_scene_id: Optional[str], kind: Optional[str], bookmark_tag: Optional[str], folder: Optional[str],
+) -> Dict[str, str]:
+    return {
+        k: v for k, v in {
+            "game_id": game_id, "speaker_id": speaker_id, "scene_id": scene_id, "route_id": route_id,
+            "custom_scene_id": custom_scene_id, "kind": kind, "bookmark_tag": bookmark_tag, "folder": folder,
+        }.items() if v
+    }
+
+
+def _record_search_history(conn: sqlite3.Connection, q: str, mode: str, filters: Dict[str, str]) -> None:
+    """写入搜索历史（连接可以是共享库，也可以是附加了共享库的工作库）。"""
+    encoded = json.dumps(filters, ensure_ascii=False, sort_keys=True)
+    prev = conn.execute(
+        "SELECT id FROM search_history WHERE query=? AND mode=? AND filters=? ORDER BY id DESC LIMIT 1",
+        (q, mode, encoded),
+    ).fetchone()
+    if prev:
+        conn.execute("DELETE FROM search_history WHERE id=?", (prev["id"],))
+    conn.execute(
+        "INSERT INTO search_history(query, mode, filters, created_at) VALUES (?,?,?,?)",
+        (q, mode, encoded, utcnow()),
+    )
+    conn.execute("DELETE FROM search_history WHERE id NOT IN (SELECT id FROM search_history ORDER BY id DESC LIMIT 40)")
+
+
+def _search_lines_conn(
     conn: sqlite3.Connection,
     q: str = "",
     mode: str = "text",
@@ -727,6 +863,8 @@ def search_lines(
     needs_review: Optional[bool] = None,
     page: int = 1,
     page_size: int = 30,
+    record_history: bool = True,
+    _max_page_size: int = 200,
 ) -> Dict[str, Any]:
     import time as _time
     t0 = _time.perf_counter()
@@ -735,7 +873,7 @@ def search_lines(
     if mode not in ("text", "regex", "fuzzy"):
         raise ValueError("mode 只能是 text / regex / fuzzy")
     page = max(1, int(page or 1))
-    page_size = max(1, min(200, int(page_size or 30)))
+    page_size = max(1, min(_max_page_size, int(page_size or 30)))
     where: List[str] = []
     params: List[Any] = []
     if game_id:
@@ -789,9 +927,16 @@ def search_lines(
     speaker_matches: List[Tuple[str, str]] = []
     if q:
         aliases_by_pair: Dict[Tuple[str, str], List[str]] = {}
-        for ar in conn.execute("SELECT game_id, character_id, alias FROM character_aliases").fetchall():
+        alias_sql = "SELECT game_id, character_id, alias FROM character_aliases"
+        char_sql = "SELECT game_id, id, canonical_name, custom_name FROM characters"
+        match_params: Tuple[Any, ...] = ()
+        if game_id:
+            alias_sql += " WHERE game_id=?"
+            char_sql += " WHERE game_id=?"
+            match_params = (game_id,)
+        for ar in conn.execute(alias_sql, match_params).fetchall():
             aliases_by_pair.setdefault((str(ar["game_id"]), str(ar["character_id"])), []).append(str(ar["alias"]))
-        for cr in conn.execute("SELECT game_id, id, canonical_name, custom_name FROM characters").fetchall():
+        for cr in conn.execute(char_sql, match_params).fetchall():
             pair = (str(cr["game_id"]), str(cr["id"]))
             names = [str(cr["canonical_name"] or "")]
             if cr["custom_name"]:
@@ -912,24 +1057,11 @@ def search_lines(
             }
         )
     elapsed = round((_time.perf_counter() - t0) * 1000, 2)
-    if q:
-        filters = {
-            k: v for k, v in {
-                "game_id": game_id, "speaker_id": speaker_id, "scene_id": scene_id, "route_id": route_id,
-                "custom_scene_id": custom_scene_id, "kind": kind, "bookmark_tag": bookmark_tag, "folder": folder,
-            }.items() if v
-        }
-        prev = conn.execute(
-            "SELECT id FROM search_history WHERE query=? AND mode=? AND filters=? ORDER BY id DESC LIMIT 1",
-            (q, mode, json.dumps(filters, ensure_ascii=False, sort_keys=True)),
-        ).fetchone()
-        if prev:
-            conn.execute("DELETE FROM search_history WHERE id=?", (prev["id"],))
-        conn.execute(
-            "INSERT INTO search_history(query, mode, filters, created_at) VALUES (?,?,?,?)",
-            (q, mode, json.dumps(filters, ensure_ascii=False, sort_keys=True), utcnow()),
+    if q and record_history:
+        _record_search_history(
+            conn, q, mode,
+            _search_filters(game_id, speaker_id, scene_id, route_id, custom_scene_id, kind, bookmark_tag, folder),
         )
-        conn.execute("DELETE FROM search_history WHERE id NOT IN (SELECT id FROM search_history ORDER BY id DESC LIMIT 40)")
     return {
         "query": q,
         "mode": mode,
@@ -946,3 +1078,106 @@ def search_lines(
         ),
         "results": results,
     }
+
+
+def _search_lines_across_works(
+    store: LibraryStore,
+    q: str = "",
+    mode: str = "text",
+    game_id: Optional[str] = None,
+    speaker_id: Optional[str] = None,
+    scene_id: Optional[str] = None,
+    route_id: Optional[str] = None,
+    custom_scene_id: Optional[str] = None,
+    kind: Optional[str] = None,
+    bookmark_tag: Optional[str] = None,
+    folder: Optional[str] = None,
+    needs_review: Optional[bool] = None,
+    page: int = 1,
+    page_size: int = 30,
+) -> Dict[str, Any]:
+    """v2 的跨作品搜索：逐部作品走各自 FTS/索引，再按 (game_id, gidx) 合并分页。"""
+    import time as _time
+    t0 = _time.perf_counter()
+    q = (q or "").strip()
+    mode = (mode or "text").lower()
+    if mode not in ("text", "regex", "fuzzy"):
+        raise ValueError("mode 只能是 text / regex / fuzzy")
+    page = max(1, int(page or 1))
+    page_size = max(1, min(200, int(page_size or 30)))
+    gids = [str(g) for g in store.game_ids()]
+    if custom_scene_id:
+        row = store.shared.execute("SELECT game_id FROM custom_scenes WHERE id=?", (custom_scene_id,)).fetchone()
+        if not row:
+            raise ValueError("自定义场景不存在")
+        gids = [g for g in gids if g == str(row["game_id"])]
+    needed = page * page_size
+    total = 0
+    merged: List[Dict[str, Any]] = []
+    for gid in gids:
+        conn = store.for_game(gid)
+        chunk = _search_lines_conn(
+            conn, q=q, mode=mode, game_id=gid, speaker_id=speaker_id, scene_id=scene_id,
+            route_id=route_id, custom_scene_id=custom_scene_id, kind=kind, bookmark_tag=bookmark_tag,
+            folder=folder, needs_review=needs_review, page=1, page_size=needed,
+            record_history=False, _max_page_size=max(200, needed),
+        )
+        total += int(chunk["total"])
+        merged.extend(chunk["results"])
+    start = (page - 1) * page_size
+    results = merged[start:start + page_size]
+    elapsed = round((_time.perf_counter() - t0) * 1000, 2)
+    if q:
+        _record_search_history(
+            store.shared, q, mode,
+            _search_filters(game_id, speaker_id, scene_id, route_id, custom_scene_id, kind, bookmark_tag, folder),
+        )
+    return {
+        "query": q,
+        "mode": mode,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "pages": max(1, (total + page_size - 1) // page_size) if total else 0,
+        "elapsed_ms": elapsed,
+        "engine": (
+            "fts5-trigram" if mode == "text" and len(q) >= 3 else
+            "like-fallback" if mode == "text" and q else
+            "python-regex" if mode == "regex" else
+            "sql-like-subsequence" if mode == "fuzzy" else "filter-only"
+        ),
+        "results": results,
+    }
+
+
+def search_lines(
+    source: Any,
+    q: str = "",
+    mode: str = "text",
+    game_id: Optional[str] = None,
+    speaker_id: Optional[str] = None,
+    scene_id: Optional[str] = None,
+    route_id: Optional[str] = None,
+    custom_scene_id: Optional[str] = None,
+    kind: Optional[str] = None,
+    bookmark_tag: Optional[str] = None,
+    folder: Optional[str] = None,
+    needs_review: Optional[bool] = None,
+    page: int = 1,
+    page_size: int = 30,
+) -> Dict[str, Any]:
+    """搜索入口：接受 LibraryStore（v2 路由）或旧的裸连接。"""
+    kwargs = dict(
+        q=q, mode=mode, game_id=game_id, speaker_id=speaker_id, scene_id=scene_id, route_id=route_id,
+        custom_scene_id=custom_scene_id, kind=kind, bookmark_tag=bookmark_tag, folder=folder,
+        needs_review=needs_review, page=page, page_size=page_size,
+    )
+    if isinstance(source, LibraryStore) and source.work_enabled:
+        if game_id:
+            if not source.shared.execute("SELECT 1 FROM games WHERE id=?", (game_id,)).fetchone():
+                # 不存在的作品仍按旧行为返回空结果并记录历史，不抛工作库缺失错误。
+                return _search_lines_conn(source.shared, **kwargs)
+            return _search_lines_conn(source.for_game(game_id), **kwargs)
+        return _search_lines_across_works(source, **kwargs)
+    conn = source.shared if isinstance(source, LibraryStore) else source
+    return _search_lines_conn(conn, **kwargs)

@@ -90,7 +90,9 @@ from .service import (
     single_character,
     _scene_export_rows,
 )
+from .store import LibraryStore
 from .text_edit import TextEditError, line_text_meta, restore_line_text, save_line_text
+from .work_database import activate_work_databases, rollback_work_databases
 
 
 _KINDS = {"dialogue", "narration", "choice", "system"}
@@ -266,25 +268,40 @@ def create_app(
                                 shutil.copytree(src, dest)
                             except OSError as exc:
                                 startup_info["errors"].append(f"seed copy {src}: {exc}")
-                conn = connect(db_file)
+                store = LibraryStore.open(db_file, library_root)
                 try:
-                    startup_info["import"] = import_all_packages(conn, library_root)
+                    startup_info["import"] = import_all_packages(store, library_root)
+                    store.commit()
                 except Exception as exc:  # 启动不应因一份坏文本包而彻底不可用。
-                    conn.rollback()
+                    store.rollback()
                     startup_info["errors"].append(str(exc))
                 finally:
-                    conn.close()
+                    store.close()
+            # 数据库 v2 的切换由显式开关控制；未启用时保持 v1.0.7 的共享库布局。
+            switch = os.environ.get("MUJIAN_WORK_DB", "").strip().lower()
+            if switch in ("1", "activate", "v2"):
+                try:
+                    startup_info["work_db"] = activate_work_databases(db_file, library_root)
+                except Exception as exc:
+                    startup_info["errors"].append(f"work-db activate: {exc}")
+            elif switch in ("rollback", "legacy"):
+                try:
+                    startup_info["work_db"] = rollback_work_databases(db_file, library_root)
+                except Exception as exc:
+                    startup_info["errors"].append(f"work-db rollback: {exc}")
             # 启动维护：清理旧的重叠场景；给非自定义角色分配不重复默认色（系统桶统一灰）。
             # 自定义颜色 color_custom=1 永不被覆盖。
             try:
-                mconn = connect(db_file)
+                mstore = LibraryStore.open(db_file, library_root)
                 try:
-                    startup_info["removed_overlapping_scenes"] = cleanup_overlapping_scenes(mconn)
-                    startup_info["recolored_characters"] = assign_all_default_colors(mconn)
-                    startup_info["catalog_refreshed"] = refresh_stale_game_catalogs(mconn)
-                    mconn.commit()
+                    startup_info["removed_overlapping_scenes"] = cleanup_overlapping_scenes(mstore)
+                    startup_info["recolored_characters"] = assign_all_default_colors(mstore.shared)
+                    # 释放共享连接上的写事务，再由工作库连接写回目录摘要。
+                    mstore.commit()
+                    startup_info["catalog_refreshed"] = refresh_stale_game_catalogs(mstore)
+                    mstore.commit()
                 finally:
-                    mconn.close()
+                    mstore.close()
             except Exception as exc:
                 startup_info["errors"].append(f"maintenance: {exc}")
         except Exception as exc:
@@ -338,6 +355,23 @@ def create_app(
         finally:
             conn.close()
 
+    def get_store() -> Iterator[LibraryStore]:
+        store = LibraryStore.open(app.state.db_file, app.state.library_root)
+        try:
+            yield store
+            store.commit()
+        except Exception:
+            store.rollback()
+            raise
+        finally:
+            store.close()
+
+    def _line_conn(store: LibraryStore, line_uid: str):
+        conn = store.line_connection(line_uid)
+        if conn is None:
+            raise HTTPException(status_code=404, detail="台词不存在，或锚点待确认")
+        return conn
+
     @app.get("/api/health")
     def health(conn=Depends(get_conn)):
         games = int(conn.execute("SELECT COUNT(*) FROM games").fetchone()[0])
@@ -366,11 +400,11 @@ def create_app(
         }
 
     @app.get("/api/overview")
-    def overview(conn=Depends(get_conn)):
-        games = get_games(conn)
-        bm = get_bookmarks(conn)
-        scenes = get_custom_scenes(conn)
-        chars = int(conn.execute("SELECT COUNT(*) FROM characters WHERE is_builtin=0 AND line_count>0").fetchone()[0])
+    def overview(store=Depends(get_store)):
+        games = get_games(store)
+        bm = get_bookmarks(store)
+        scenes = get_custom_scenes(store)
+        chars = int(store.shared.execute("SELECT COUNT(*) FROM characters WHERE is_builtin=0 AND line_count>0").fetchone()[0])
         return {
             "stats": {
                 "games": len(games),
@@ -386,8 +420,8 @@ def create_app(
         }
 
     @app.get("/api/games")
-    def games(conn=Depends(get_conn)):
-        return {"items": get_games(conn)}
+    def games(store=Depends(get_store)):
+        return {"items": get_games(store)}
 
     @app.get("/api/library/tree")
     def library_tree_api(conn=Depends(get_conn)):
@@ -451,39 +485,40 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc))
 
     @app.post("/api/cleaning/run")
-    def cleaning_run(payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)):
+    def cleaning_run(payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
         try:
-            result = run_cleaning(conn, app.state.data_root, app.state.library_root, app.state.config_root, payload)
+            result = run_cleaning(store, app.state.data_root, app.state.library_root, app.state.config_root, payload)
             if result.get("mode") == "clean_and_load":
-                conn.commit()
+                store.commit()
             return result
         except CleaningError as exc:
-            conn.rollback()
+            store.rollback()
             raise HTTPException(status_code=422, detail=str(exc))
 
     @app.get("/api/library/rail/scenes")
     def library_rail_scenes(
         q: str = "", sort: str = "work", limit: int = Query(40, ge=1, le=100),
-        offset: int = Query(0, ge=0), conn=Depends(get_conn),
+        offset: int = Query(0, ge=0), store=Depends(get_store),
     ):
-        return rail_scenes(conn, q=q, sort=sort, limit=limit, offset=offset)
+        return rail_scenes(store, q=q, sort=sort, limit=limit, offset=offset)
 
     @app.get("/api/library/rail/bookmarks")
     def library_rail_bookmarks(
         q: str = "", sort: str = "work", limit: int = Query(40, ge=1, le=100),
-        offset: int = Query(0, ge=0), conn=Depends(get_conn),
+        offset: int = Query(0, ge=0), store=Depends(get_store),
     ):
-        return rail_bookmarks(conn, q=q, sort=sort, limit=limit, offset=offset)
+        return rail_bookmarks(store, q=q, sort=sort, limit=limit, offset=offset)
 
     @app.get("/api/games/{game_id}")
-    def game_detail(game_id: str, conn=Depends(get_conn)):
-        detail = get_game_detail(conn, game_id)
+    def game_detail(game_id: str, store=Depends(get_store)):
+        detail = get_game_detail(store, game_id)
         if not detail:
             raise HTTPException(status_code=404, detail="作品不存在")
         return detail
 
     @app.patch("/api/games/{game_id}")
-    def update_game(game_id: str, payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)):
+    def update_game(game_id: str, payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
+        conn = store.shared
         _require_game(conn, game_id)
         fields: List[str] = []
         params: List[Any] = []
@@ -504,23 +539,25 @@ def create_app(
             fields.append("is_pinned=?")
             params.append(1 if payload["is_pinned"] else 0)
         if not fields:
-            return get_game_detail(conn, game_id)
+            return get_game_detail(store, game_id)
         fields.append("updated_at=?")
         params.extend([utcnow(), game_id])
         conn.execute(f"UPDATE games SET {', '.join(fields)} WHERE id=?", params)
-        conn.commit()
-        return get_game_detail(conn, game_id)
+        store.commit()
+        return get_game_detail(store, game_id)
 
     @app.get("/api/games/{game_id}/progress")
-    def get_progress(game_id: str, conn=Depends(get_conn)):
-        _require_game(conn, game_id)
-        row = conn.execute("SELECT * FROM reading_progress WHERE game_id=?", (game_id,)).fetchone()
+    def get_progress(game_id: str, store=Depends(get_store)):
+        shared = store.shared
+        _require_game(shared, game_id)
+        wconn = store.for_game(game_id)
+        row = shared.execute("SELECT * FROM reading_progress WHERE game_id=?", (game_id,)).fetchone()
         progress = None
         if row:
-            line = conn.execute(
+            line = wconn.execute(
                 "SELECT gidx, scene_id FROM lines WHERE line_uid=? AND game_id=?", (row["line_uid"], game_id)
             ).fetchone()
-            total = int(conn.execute("SELECT COUNT(*) FROM lines WHERE game_id=?", (game_id,)).fetchone()[0])
+            total = int(wconn.execute("SELECT COUNT(*) FROM lines WHERE game_id=?", (game_id,)).fetchone()[0])
             progress = {
                 "line_uid": row["line_uid"],
                 "updated_at": row["updated_at"],
@@ -530,15 +567,17 @@ def create_app(
             }
         chapters = {
             str(r["scene_id"]): {"line_uid": r["line_uid"], "updated_at": r["updated_at"]}
-            for r in conn.execute("SELECT * FROM chapter_progress WHERE game_id=?", (game_id,)).fetchall()
+            for r in shared.execute("SELECT * FROM chapter_progress WHERE game_id=?", (game_id,)).fetchall()
         }
         return {"progress": progress, "chapters": chapters}
 
     @app.put("/api/games/{game_id}/progress")
-    def put_progress(game_id: str, payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)):
-        _require_game(conn, game_id)
+    def put_progress(game_id: str, payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
+        shared = store.shared
+        _require_game(shared, game_id)
+        wconn = store.for_game(game_id)
         uid = str(payload.get("line_uid") or "")
-        line = conn.execute(
+        line = wconn.execute(
             "SELECT gidx, scene_id FROM lines WHERE line_uid=? AND game_id=?", (uid, game_id)
         ).fetchone()
         if not line:
@@ -547,22 +586,22 @@ def create_app(
         if scene_id != line["scene_id"]:
             raise HTTPException(status_code=422, detail="进度锚点不在指定章节内")
         now = utcnow()
-        conn.execute(
+        shared.execute(
             """
             INSERT INTO reading_progress(game_id,line_uid,updated_at) VALUES (?,?,?)
             ON CONFLICT(game_id) DO UPDATE SET line_uid=excluded.line_uid, updated_at=excluded.updated_at
             """,
             (game_id, uid, now),
         )
-        conn.execute(
+        shared.execute(
             """
             INSERT INTO chapter_progress(game_id,scene_id,line_uid,updated_at) VALUES (?,?,?,?)
             ON CONFLICT(game_id,scene_id) DO UPDATE SET line_uid=excluded.line_uid, updated_at=excluded.updated_at
             """,
             (game_id, scene_id, uid, now),
         )
-        total = int(conn.execute("SELECT COUNT(*) FROM lines WHERE game_id=?", (game_id,)).fetchone()[0])
-        conn.commit()
+        total = int(wconn.execute("SELECT COUNT(*) FROM lines WHERE game_id=?", (game_id,)).fetchone()[0])
+        store.commit()
         return {
             "progress": {
                 "line_uid": uid, "updated_at": now, "gidx": int(line["gidx"]),
@@ -573,14 +612,14 @@ def create_app(
         }
 
     @app.post("/api/library/import")
-    def library_import(payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)):
+    def library_import(payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
         source = str(payload.get("source_path") or "").strip()
         if not source:
             raise HTTPException(status_code=422, detail="请选择清洗后的标准包目录")
         try:
-            result = import_standard_package(conn, app.state.library_root, app.state.config_root, source)
+            result = import_standard_package(store, app.state.library_root, app.state.config_root, source)
             # FastAPI 0.86 的 yield 依赖清理在响应发送之后；写操作必须在返回前提交，前端才能立刻读到新库。
-            conn.commit()
+            store.commit()
             return result
         except PackageValidationError as exc:
             raise HTTPException(status_code=422, detail=exc.to_dict())
@@ -588,11 +627,11 @@ def create_app(
             raise HTTPException(status_code=409 if "已经在" in str(exc) else 400, detail=str(exc))
 
     @app.delete("/api/games/{game_id}")
-    def game_delete(game_id: str, delete_user_data: bool = False, conn=Depends(get_conn)):
-        _require_game(conn, game_id)
+    def game_delete(game_id: str, delete_user_data: bool = False, store=Depends(get_store)):
+        _require_game(store.shared, game_id)
         try:
-            result = delete_game(conn, app.state.library_root, app.state.config_root, game_id, delete_user_data=delete_user_data)
-            conn.commit()
+            result = delete_game(store, app.state.library_root, app.state.config_root, game_id, delete_user_data=delete_user_data)
+            store.commit()
             return result
         except LibraryError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
@@ -625,11 +664,11 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc))
 
     @app.delete("/api/games/{game_id}/chapters/{chapter_id}")
-    def chapter_delete(game_id: str, chapter_id: str, conn=Depends(get_conn)):
-        _require_game(conn, game_id)
+    def chapter_delete(game_id: str, chapter_id: str, store=Depends(get_store)):
+        _require_game(store.shared, game_id)
         try:
-            result = delete_chapter(conn, app.state.library_root, app.state.config_root, game_id, chapter_id)
-            conn.commit()
+            result = delete_chapter(store.for_game(game_id), app.state.library_root, app.state.config_root, game_id, chapter_id)
+            store.commit()
             return result
         except LibraryError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
@@ -640,9 +679,10 @@ def create_app(
         q: str = "",
         search_by: str = "text",
         scene_id: Optional[str] = None,
-        conn=Depends(get_conn),
+        store=Depends(get_store),
     ):
-        _require_game(conn, game_id)
+        _require_game(store.shared, game_id)
+        conn = store.for_game(game_id)
         if search_by not in ("text", "character"):
             raise HTTPException(status_code=422, detail="search_by 只能是 text 或 character")
         return reader_search(conn, game_id=game_id, q=q, search_by=search_by, scene_id=scene_id or None)
@@ -656,8 +696,10 @@ def create_app(
         route_id: Optional[str] = None,
         speaker_id: Optional[str] = None,
         needs_review: Optional[bool] = None,
-        conn=Depends(get_conn),
+        store=Depends(get_store),
     ):
+        _require_game(store.shared, game_id)
+        conn = store.for_game(game_id)
         _require_game(conn, game_id)
         where = ["game_id=?"]
         params: List[Any] = [game_id]
@@ -689,8 +731,10 @@ def create_app(
         before: int = Query(60, ge=0, le=300),
         after: int = Query(120, ge=0, le=300),
         limit: int = Query(120, ge=1, le=400),
-        conn=Depends(get_conn),
+        store=Depends(get_store),
     ):
+        _require_game(store.shared, game_id)
+        conn = store.for_game(game_id)
         _require_game(conn, game_id)
         if not conn.execute("SELECT 1 FROM scenes WHERE id=? AND game_id=?", (scene_id, game_id)).fetchone():
             raise HTTPException(status_code=404, detail="章节不存在")
@@ -736,15 +780,20 @@ def create_app(
         }
 
     @app.get("/api/games/{game_id}/chapters/{chapter_id}/bookmarked-lines")
-    def chapter_bookmarked_lines(game_id: str, chapter_id: str, conn=Depends(get_conn)):
-        _require_game(conn, game_id)
-        if not conn.execute("SELECT 1 FROM scenes WHERE id=? AND game_id=?", (chapter_id, game_id)).fetchone():
+    def chapter_bookmarked_lines(game_id: str, chapter_id: str, store=Depends(get_store)):
+        _require_game(store.shared, game_id)
+        if not store.shared.execute("SELECT 1 FROM scenes WHERE id=? AND game_id=?", (chapter_id, game_id)).fetchone():
             raise HTTPException(status_code=404, detail="章节不存在")
-        rows = conn.execute(
-            "SELECT b.line_uid FROM bookmarks b JOIN lines l ON l.line_uid=b.line_uid WHERE b.game_id=? AND l.game_id=? AND l.scene_id=? ORDER BY l.gidx",
-            (game_id, game_id, chapter_id),
+        marked = {str(r["line_uid"]) for r in store.shared.execute(
+            "SELECT line_uid FROM bookmarks WHERE game_id=?", (game_id,)
+        ).fetchall()}
+        if not marked:
+            return {"line_uids": []}
+        # 书签在共享库，顺序与章节归属在作品工作库；先按 gidx 取章节台词再过滤。
+        rows = store.for_game(game_id).execute(
+            "SELECT line_uid FROM lines WHERE game_id=? AND scene_id=? ORDER BY gidx", (game_id, chapter_id)
         ).fetchall()
-        return {"line_uids": [r["line_uid"] for r in rows]}
+        return {"line_uids": [r["line_uid"] for r in rows if r["line_uid"] in marked]}
 
     @app.get("/api/games/{game_id}/chapters")
     def game_chapters_api(game_id: str, conn=Depends(get_conn)):
@@ -752,12 +801,13 @@ def create_app(
         return game_chapters(conn, game_id)
 
     @app.get("/api/games/{game_id}/chapters/{chapter_id}/scene-markers")
-    def chapter_scene_markers(game_id: str, chapter_id: str, conn=Depends(get_conn)):
-        _require_game(conn, game_id)
-        return scene_markers(conn, game_id, chapter_id)
+    def chapter_scene_markers(game_id: str, chapter_id: str, store=Depends(get_store)):
+        _require_game(store.shared, game_id)
+        return scene_markers(store.for_game(game_id), game_id, chapter_id)
 
     @app.get("/api/lines/{line_uid}")
-    def line_detail(line_uid: str, conn=Depends(get_conn)):
+    def line_detail(line_uid: str, store=Depends(get_store)):
+        conn = _line_conn(store, line_uid)
         row = _require_line(conn, line_uid)
         gid = str(row["game_id"])
         before = conn.execute(
@@ -808,23 +858,25 @@ def create_app(
         }
 
     @app.patch("/api/lines/{line_uid}/text")
-    def line_text_patch(line_uid: str, payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)):
+    def line_text_patch(line_uid: str, payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
+        conn = _line_conn(store, line_uid)
         _require_line(conn, line_uid)
         try:
             result = save_line_text(conn, app.state.library_root, line_uid, payload.get("text"))
         except TextEditError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
-        conn.commit()
+        store.commit()
         return {"line": fetch_line_public(conn, line_uid), **result}
 
     @app.post("/api/lines/{line_uid}/text/restore")
-    def line_text_restore(line_uid: str, conn=Depends(get_conn)):
+    def line_text_restore(line_uid: str, store=Depends(get_store)):
+        conn = _line_conn(store, line_uid)
         _require_line(conn, line_uid)
         try:
             result = restore_line_text(conn, app.state.library_root, line_uid)
         except TextEditError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
-        conn.commit()
+        store.commit()
         return {"line": fetch_line_public(conn, line_uid), **result}
 
     @app.get("/api/games/{game_id}/review")
@@ -832,8 +884,10 @@ def create_app(
         game_id: str,
         offset: int = Query(0, ge=0),
         limit: int = Query(30, ge=1, le=200),
-        conn=Depends(get_conn),
+        store=Depends(get_store),
     ):
+        _require_game(store.shared, game_id)
+        conn = store.for_game(game_id)
         _require_game(conn, game_id)
         total = int(conn.execute("SELECT COUNT(*) FROM lines WHERE game_id=? AND needs_review=1", (game_id,)).fetchone()[0])
         rows = conn.execute(
@@ -871,7 +925,8 @@ def create_app(
         refresh_game_catalog(conn, game_id)
 
     @app.patch("/api/lines/{line_uid}/review")
-    def review_patch(line_uid: str, payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)):
+    def review_patch(line_uid: str, payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
+        conn = _line_conn(store, line_uid)
         speaker_id = str(payload.get("speaker_id") or "")
         kind = payload.get("kind")
         note = str(payload.get("note") or "")
@@ -879,10 +934,12 @@ def create_app(
             kind = None
         gid = _apply_override(conn, line_uid, speaker_id, kind, note)
         _after_review_change(conn, gid)
+        store.commit()
         return {"line": fetch_line_public(conn, line_uid)}
 
     @app.delete("/api/lines/{line_uid}/review")
-    def review_reset(line_uid: str, conn=Depends(get_conn)):
+    def review_reset(line_uid: str, store=Depends(get_store)):
+        conn = _line_conn(store, line_uid)
         row = _require_line(conn, line_uid)
         gid = str(row["game_id"])
         conn.execute("DELETE FROM line_overrides WHERE line_uid=?", (line_uid,))
@@ -892,38 +949,46 @@ def create_app(
             import_textpack(conn, package)
         else:
             _after_review_change(conn, gid)
+        store.commit()
         return {"line": fetch_line_public(conn, line_uid)}
 
     @app.post("/api/review/batch")
-    def review_batch(payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)):
+    def review_batch(payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
         uids = [str(x) for x in (payload.get("line_uids") or [])]
         if not uids:
             raise HTTPException(status_code=422, detail="请选择至少一行")
         speaker_id = str(payload.get("speaker_id") or "")
         kind = payload.get("kind") or None
         note = str(payload.get("note") or "批量校对")
-        rows = [conn.execute("SELECT * FROM lines WHERE line_uid=?", (u,)).fetchone() for u in uids]
-        if any(r is None for r in rows):
+        owners = {u: store.line_owner(u) for u in uids}
+        if any(not gid for gid in owners.values()):
             raise HTTPException(status_code=404, detail="部分台词不存在或锚点待确认")
-        game_ids = {str(r["game_id"]) for r in rows if r is not None}
+        game_ids = {str(gid) for gid in owners.values() if gid}
         if len(game_ids) != 1:
             raise HTTPException(status_code=422, detail="批量校对一次只能处理同一部作品的台词")
         gid = next(iter(game_ids))
+        conn = store.for_game(gid)
+        rows = [conn.execute("SELECT * FROM lines WHERE line_uid=?", (u,)).fetchone() for u in uids]
+        if any(r is None for r in rows):
+            raise HTTPException(status_code=404, detail="部分台词不存在或锚点待确认")
         for uid in uids:
             _apply_override(conn, uid, speaker_id, kind, note)
         _after_review_change(conn, gid)
         refreshed = [conn.execute("SELECT * FROM lines WHERE line_uid=?", (u,)).fetchone() for u in uids]
+        store.commit()
         return {"updated": len(uids), "lines": fetch_lines_public(conn, refreshed)}
 
     @app.get("/api/games/{game_id}/characters")
-    def characters(game_id: str, include_special: bool = True, conn=Depends(get_conn)):
-        _require_game(conn, game_id)
+    def characters(game_id: str, include_special: bool = True, store=Depends(get_store)):
+        conn = store.for_game(game_id)
+        _require_game(store.shared, game_id)
         return {"items": game_characters(conn, game_id, include_special=include_special)}
 
     @app.patch("/api/games/{game_id}/characters/{character_id}")
     def update_character(
-        game_id: str, character_id: str, payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)
+        game_id: str, character_id: str, payload: Dict[str, Any] = Body(...), store=Depends(get_store)
     ):
+        conn = store.for_game(game_id)
         _require_game(conn, game_id)
         existing_char = conn.execute("SELECT * FROM characters WHERE game_id=? AND id=?", (game_id, character_id)).fetchone()
         if not existing_char:
@@ -961,13 +1026,14 @@ def create_app(
             )
             if name_changed:
                 refresh_character_search(conn, game_id, character_id)
-        conn.commit()
+        store.commit()
         return _one_character(conn, game_id, character_id)
 
     @app.post("/api/games/{game_id}/characters/{character_id}/aliases")
     def add_alias(
-        game_id: str, character_id: str, payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)
+        game_id: str, character_id: str, payload: Dict[str, Any] = Body(...), store=Depends(get_store)
     ):
+        conn = store.for_game(game_id)
         _require_game(conn, game_id)
         _one_character(conn, game_id, character_id)
         alias = str(payload.get("alias") or "").strip()[:60]
@@ -981,11 +1047,12 @@ def create_app(
         except Exception:
             raise HTTPException(status_code=409, detail="这个别名已经存在")
         refresh_character_search(conn, game_id, character_id)
-        conn.commit()
+        store.commit()
         return _one_character(conn, game_id, character_id)
 
     @app.delete("/api/games/{game_id}/characters/{character_id}/aliases/{alias_id}")
-    def delete_alias(game_id: str, character_id: str, alias_id: int, conn=Depends(get_conn)):
+    def delete_alias(game_id: str, character_id: str, alias_id: int, store=Depends(get_store)):
+        conn = store.for_game(game_id)
         row = conn.execute(
             "SELECT * FROM character_aliases WHERE id=? AND game_id=? AND character_id=?",
             (alias_id, game_id, character_id),
@@ -994,7 +1061,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="别名不存在")
         conn.execute("DELETE FROM character_aliases WHERE id=?", (alias_id,))
         refresh_character_search(conn, game_id, character_id)
-        conn.commit()
+        store.commit()
         return _one_character(conn, game_id, character_id)
 
     @app.get("/api/games/{game_id}/characters/{character_id}/lines")
@@ -1003,8 +1070,10 @@ def create_app(
         character_id: str,
         offset: int = Query(0, ge=0),
         limit: int = Query(50, ge=1, le=300),
-        conn=Depends(get_conn),
+        store=Depends(get_store),
     ):
+        _require_game(store.shared, game_id)
+        conn = store.for_game(game_id)
         _one_character(conn, game_id, character_id)
         total = int(
             conn.execute(
@@ -1032,14 +1101,17 @@ def create_app(
         needs_review: Optional[bool] = None,
         page: int = Query(1, ge=1),
         page_size: int = Query(30, ge=1, le=200),
-        conn=Depends(get_conn),
+        store=Depends(get_store),
     ):
         try:
-            return search_lines(
-                conn, q=q, mode=mode, game_id=game_id, speaker_id=speaker_id, scene_id=scene_id,
+            result = search_lines(
+                store, q=q, mode=mode, game_id=game_id, speaker_id=speaker_id, scene_id=scene_id,
                 route_id=route_id, custom_scene_id=custom_scene_id, kind=kind, bookmark_tag=bookmark_tag,
                 folder=folder, needs_review=needs_review, page=page, page_size=page_size,
             )
+            # 搜索历史可能写入共享库；FastAPI 0.86 的 yield 依赖清理晚于响应，先提交再返回。
+            store.commit()
+            return result
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1085,32 +1157,34 @@ def create_app(
 
     @app.get("/api/bookmarks")
     def bookmarks(
-        folder: Optional[str] = None, tag: Optional[str] = None, q: Optional[str] = None, conn=Depends(get_conn)
+        folder: Optional[str] = None, tag: Optional[str] = None, q: Optional[str] = None, store=Depends(get_store)
     ):
-        return get_bookmarks(conn, folder=folder, tag=tag, q=q)
+        return get_bookmarks(store, folder=folder, tag=tag, q=q)
 
     @app.get("/api/bookmarks/export")
     def bookmark_export(
-        format: str = "md", folder: Optional[str] = None, tag: Optional[str] = None, conn=Depends(get_conn)
+        format: str = "md", folder: Optional[str] = None, tag: Optional[str] = None, store=Depends(get_store)
     ):
         try:
-            content, media, filename = export_bookmarks(conn, format, folder=folder, tag=tag)
+            content, media, filename = export_bookmarks(store, format, folder=folder, tag=tag)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return _download(content, media, filename)
 
     @app.post("/api/bookmarks")
-    def bookmark_create(payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)):
+    def bookmark_create(payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
         line_uid = str(payload.get("line_uid") or "")
+        conn = _line_conn(store, line_uid)
         line = _require_line(conn, line_uid)
-        if conn.execute("SELECT 1 FROM bookmarks WHERE line_uid=?", (line_uid,)).fetchone():
+        shared = store.shared
+        if shared.execute("SELECT 1 FROM bookmarks WHERE line_uid=?", (line_uid,)).fetchone():
             raise HTTPException(status_code=409, detail="这句台词已经收藏")
         now = utcnow()
         bid = "bm_" + uuid.uuid4().hex[:10]
         folder = ""
         note = str(payload.get("note") or "")[:2000]
         tags = clean_tags(payload.get("tags"))
-        conn.execute(
+        shared.execute(
             """
             INSERT INTO bookmarks
               (id, game_id, line_uid, folder, note, tags, fallback, anchor_status, created_at, updated_at)
@@ -1122,11 +1196,12 @@ def create_app(
                 "ok", now, now,
             ),
         )
-        conn.commit()
-        return next(x for x in get_bookmarks(conn)["items"] if x["id"] == bid)
+        store.commit()
+        return next(x for x in get_bookmarks(store)["items"] if x["id"] == bid)
 
     @app.patch("/api/bookmarks/{bookmark_id}")
-    def bookmark_update(bookmark_id: str, payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)):
+    def bookmark_update(bookmark_id: str, payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
+        conn = store.shared
         row = conn.execute("SELECT * FROM bookmarks WHERE id=?", (bookmark_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="收藏不存在")
@@ -1145,8 +1220,8 @@ def create_app(
             fields.append("updated_at=?")
             params.extend([utcnow(), bookmark_id])
             conn.execute(f"UPDATE bookmarks SET {', '.join(fields)} WHERE id=?", params)
-        conn.commit()
-        return next(x for x in get_bookmarks(conn)["items"] if x["id"] == bookmark_id)
+        store.commit()
+        return next(x for x in get_bookmarks(store)["items"] if x["id"] == bookmark_id)
 
     @app.delete("/api/bookmarks/{bookmark_id}")
     def bookmark_delete(bookmark_id: str, conn=Depends(get_conn)):
@@ -1162,9 +1237,9 @@ def create_app(
         q: Optional[str] = None,
         tag: Optional[str] = None,
         pinned: Optional[bool] = None,
-        conn=Depends(get_conn),
+        store=Depends(get_store),
     ):
-        items = get_custom_scenes(conn, game_id)
+        items = get_custom_scenes(store, game_id)
         if q:
             n = q.casefold()
             items = [x for x in items if n in (x["name"] + " " + x["note"] + " " + " ".join(x["tags"])).casefold()]
@@ -1175,16 +1250,17 @@ def create_app(
         return {"items": items}
 
     @app.get("/api/custom-scenes/{scene_id}")
-    def custom_scene_get(scene_id: str, conn=Depends(get_conn)):
-        row = conn.execute("SELECT * FROM custom_scenes WHERE id=?", (scene_id,)).fetchone()
+    def custom_scene_get(scene_id: str, store=Depends(get_store)):
+        row = store.shared.execute("SELECT * FROM custom_scenes WHERE id=?", (scene_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="自定义场景不存在")
-        return custom_scene_public(conn, row)
+        return custom_scene_public(store, row)
 
     @app.post("/api/custom-scenes")
-    def custom_scene_create(payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)):
+    def custom_scene_create(payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
         game_id = str(payload.get("game_id") or "")
-        _require_game(conn, game_id)
+        _require_game(store.shared, game_id)
+        conn = store.for_game(game_id)
         name = str(payload.get("name") or "").strip()[:80]
         if not name:
             raise HTTPException(status_code=422, detail="请给场景命名")
@@ -1214,15 +1290,16 @@ def create_app(
                 1 if payload.get("pinned") else 0, "ok", now, now,
             ),
         )
-        conn.commit()
+        store.commit()
         return custom_scene_public(conn, conn.execute("SELECT * FROM custom_scenes WHERE id=?", (sid,)).fetchone())
 
     @app.patch("/api/custom-scenes/{scene_id}")
-    def custom_scene_update(scene_id: str, payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)):
-        existing = conn.execute("SELECT * FROM custom_scenes WHERE id=?", (scene_id,)).fetchone()
+    def custom_scene_update(scene_id: str, payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
+        existing = store.shared.execute("SELECT * FROM custom_scenes WHERE id=?", (scene_id,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="自定义场景不存在")
         gid = str(existing["game_id"])
+        conn = store.for_game(gid)
         fields: List[str] = []
         params: List[Any] = []
         if "name" in payload:
@@ -1271,7 +1348,7 @@ def create_app(
             fields.append("updated_at=?")
             params.extend([utcnow(), scene_id])
             conn.execute(f"UPDATE custom_scenes SET {', '.join(fields)} WHERE id=?", params)
-        conn.commit()
+        store.commit()
         return custom_scene_public(conn, conn.execute("SELECT * FROM custom_scenes WHERE id=?", (scene_id,)).fetchone())
 
     @app.delete("/api/custom-scenes/{scene_id}")
@@ -1308,9 +1385,9 @@ def create_app(
         return custom_scene_public(conn, conn.execute("SELECT * FROM custom_scenes WHERE id=?", (new_id,)).fetchone())
 
     @app.get("/api/custom-scenes/{scene_id}/export")
-    def custom_scene_export(scene_id: str, format: str = "txt", conn=Depends(get_conn)):
+    def custom_scene_export(scene_id: str, format: str = "txt", store=Depends(get_store)):
         try:
-            content, media, filename = _scene_export_rows(conn, scene_id, format)
+            content, media, filename = _scene_export_rows(store, scene_id, format)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ScopeError as exc:
@@ -1325,11 +1402,15 @@ def create_app(
         scope_type: str = "game",
         scope_id: Optional[str] = None,
         buckets: int = Query(10, ge=1, le=50),
-        conn=Depends(get_conn),
+        store=Depends(get_store),
     ):
+        _require_game(store.shared, game_id)
+        conn = store.for_game(game_id)
         _require_game(conn, game_id)
         try:
-            return cached_analysis_payload(conn, game_id, scope_type, scope_id, requested_buckets=buckets)
+            payload = cached_analysis_payload(conn, game_id, scope_type, scope_id, requested_buckets=buckets)
+            store.commit()
+            return payload
         except ScopeError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
 
@@ -1341,8 +1422,10 @@ def create_app(
         start_index: int = Query(0, ge=0),
         end_index: int = Query(0, ge=0),
         character_id: Optional[str] = None,
-        conn=Depends(get_conn),
+        store=Depends(get_store),
     ):
+        _require_game(store.shared, game_id)
+        conn = store.for_game(game_id)
         _require_game(conn, game_id)
         try:
             rows = line_ids_in_index_range(
@@ -1355,13 +1438,14 @@ def create_app(
 
     # 启动时的锚点恢复汇总也随时可查。
     @app.post("/api/rebind")
-    def rebind_now(conn=Depends(get_conn)):
-        report = rebind_user_anchors(conn)
+    def rebind_now(store=Depends(get_store)):
+        report = rebind_user_anchors(store)
         report["at"] = utcnow()
-        conn.execute(
+        store.shared.execute(
             "INSERT INTO meta(key,value) VALUES('last_rebind_report',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (json.dumps(report, ensure_ascii=False),),
         )
+        store.commit()
         return report
 
     @app.get("/{full_path:path}", include_in_schema=False)

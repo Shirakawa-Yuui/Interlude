@@ -21,6 +21,8 @@ from .importer import (
     rebind_user_anchors,
 )
 from .containers import ContainerError, extract_zip_safely, write_directory_zip
+from .store import LibraryStore, game_conn, shared_conn
+from .work_database import create_empty_work_database, remove_work_database
 
 
 class LibraryError(ValueError):
@@ -130,8 +132,11 @@ def _restore_snapshot(conn: sqlite3.Connection, gid: str, config_file: Path) -> 
 
 
 def import_standard_package(
-    conn: sqlite3.Connection, library_dir: Path | str, config_dir: Path | str, source: Path | str
+    source_conn: Any, library_dir: Path | str, config_dir: Path | str, source: Path | str
 ) -> Dict[str, Any]:
+    store = source_conn if isinstance(source_conn, LibraryStore) else None
+    work_mode = bool(store is not None and store.work_enabled)
+    conn = shared_conn(source_conn)
     source_path = Path(source).expanduser().resolve()
     lib = Path(library_dir).expanduser().resolve()
     lib.mkdir(parents=True, exist_ok=True)
@@ -166,14 +171,34 @@ def import_standard_package(
         temp = lib / f".importing-{gid}"
         if temp.exists():
             shutil.rmtree(temp)
-        shutil.copytree(incoming, temp)
+        # 工作库是阅读器内部数据，不属于标准包；内部目录导入时也不能把它拷进新包。
+        shutil.copytree(incoming, temp, ignore=shutil.ignore_patterns(
+            "work.sqlite3", "work.sqlite3-wal", "work.sqlite3-shm", "work.sqlite3-journal"
+        ))
         try:
             temp.replace(dest)
-            result = import_textpack(conn, dest)
-            restored = _restore_snapshot(conn, gid, _config_file(Path(config_dir), gid))
             from .library_read import cleanup_overlapping_scenes
-            cleanup_overlapping_scenes(conn)
+            if work_mode:
+                create_empty_work_database(lib, gid)
+                wconn = store.for_game(gid)
+                result = import_textpack(wconn, dest)
+                restored = _restore_snapshot(wconn, gid, _config_file(Path(config_dir), gid))
+                # 导入文本已在工作库连接上同时写过共享表；先提交释放共享库写锁，
+                # 清理旧的重叠场景再单独执行（失败也不能把用户刚导入的包删掉）。
+                store.commit()
+                try:
+                    cleanup_overlapping_scenes(store)
+                    store.commit()
+                except Exception:
+                    store.rollback()
+            else:
+                result = import_textpack(conn, dest)
+                restored = _restore_snapshot(conn, gid, _config_file(Path(config_dir), gid))
+                cleanup_overlapping_scenes(conn)
         except Exception:
+            if work_mode:
+                store.rollback()
+                store.close_game(gid)
             if dest.exists():
                 shutil.rmtree(dest, ignore_errors=True)
             if temp.exists():
@@ -186,12 +211,15 @@ def import_standard_package(
 
 
 def delete_game(
-    conn: sqlite3.Connection,
+    source: Any,
     library_dir: Path | str,
     config_dir: Path | str,
     gid: str,
     delete_user_data: bool = False,
 ) -> Dict[str, Any]:
+    store = source if isinstance(source, LibraryStore) else None
+    work_mode = bool(store is not None and store.work_enabled)
+    conn = shared_conn(source)
     game = conn.execute("SELECT * FROM games WHERE id=?", (gid,)).fetchone()
     if not game:
         raise LibraryError("作品不存在")
@@ -210,13 +238,23 @@ def delete_game(
         cfg_file.unlink(missing_ok=True)
     else:
         cfg_file.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    # 清理 FTS 行，再删除作品及其用户配置。
-    conn.execute("DELETE FROM lines_fts WHERE rowid IN (SELECT id FROM lines WHERE game_id=?)", (gid,))
-    conn.execute("DELETE FROM analysis_cache WHERE cache_key LIKE ?", (f"{gid}|%",))
-    for table in ("bookmarks", "custom_scenes", "reading_progress", "chapter_progress", "line_overrides", "character_aliases", "routes", "scenes", "lines"):
+    if work_mode:
+        store.close_game(gid)
+        if store.has_work_database(gid):
+            remove_work_database(store.library_root, gid)
+    else:
+        # 旧共享布局：清理共享库里的 FTS 行与重数据。
+        conn.execute("DELETE FROM lines_fts WHERE rowid IN (SELECT id FROM lines WHERE game_id=?)", (gid,))
+        conn.execute(
+            "DELETE FROM analysis_cache WHERE substr(cache_key,1,length(?))=?", (gid + "|", gid + "|")
+        )
+        for table in ("lines", "speaker_stats", "timeline_buckets"):
+            conn.execute(f"DELETE FROM {table} WHERE game_id=?", (gid,))
+    for table in ("bookmarks", "custom_scenes", "reading_progress", "chapter_progress", "line_overrides", "character_aliases", "routes", "scenes"):
         conn.execute(f"DELETE FROM {table} WHERE game_id=?", (gid,))
     conn.execute("DELETE FROM games WHERE id=?", (gid,))
     conn.execute("DELETE FROM game_catalog WHERE game_id=?", (gid,))
+    conn.execute("DELETE FROM line_directory WHERE game_id=?", (gid,))
     lib = Path(library_dir).resolve()
     copy_dir = lib / gid
     package_deleted = False
@@ -272,7 +310,9 @@ def export_standard_package(conn: sqlite3.Connection, library_dir: Path | str, g
     try:
         with tempfile.TemporaryDirectory(prefix="mujian-export-") as td:
             staged = Path(td) / "package"
-            shutil.copytree(src, staged)
+            shutil.copytree(src, staged, ignore=shutil.ignore_patterns(
+                "work.sqlite3", "work.sqlite3-wal", "work.sqlite3-shm", "work.sqlite3-journal"
+            ))
             # 显示名 / 开发商是阅读器库内的用户可见覆盖；导出时写回标准包清单。
             # 角色昵称、颜色、书签、场景、进度等个人数据不在标准包文件里，因此不会被导出。
             manifest_path = staged / "manifest.json"
@@ -320,7 +360,8 @@ def rename_chapter(conn: sqlite3.Connection, library_dir: Path | str, gid: str, 
     return {"id": chapter_id, "game_id": gid, "name": name}
 
 
-def delete_chapter(conn: sqlite3.Connection, library_dir: Path | str, config_dir: Path | str, gid: str, chapter_id: str) -> Dict[str, Any]:
+def delete_chapter(source: Any, library_dir: Path | str, config_dir: Path | str, gid: str, chapter_id: str) -> Dict[str, Any]:
+    conn = game_conn(source, gid)
     pkg = _library_package_dir(conn, library_dir, gid)
     scene_row = conn.execute("SELECT * FROM scenes WHERE id=? AND game_id=?", (chapter_id, gid)).fetchone()
     if not scene_row:
@@ -365,6 +406,11 @@ def delete_chapter(conn: sqlite3.Connection, library_dir: Path | str, config_dir
         conn.executemany("DELETE FROM lines_fts WHERE rowid=?", [(i,) for i in removed_ids])
     conn.execute("DELETE FROM line_overrides WHERE game_id=? AND line_uid IN (SELECT line_uid FROM lines WHERE game_id=? AND scene_id=?)", (gid, gid, chapter_id))
     conn.execute("DELETE FROM lines WHERE game_id=? AND scene_id=?", (gid, chapter_id))
+    conn.execute("DELETE FROM line_directory WHERE game_id=?", (gid,))
+    conn.execute(
+        "INSERT OR IGNORE INTO line_directory(line_uid,game_id) SELECT line_uid,game_id FROM lines WHERE game_id=?",
+        (gid,),
+    )
     conn.execute("DELETE FROM chapter_progress WHERE game_id=? AND scene_id=?", (gid, chapter_id))
     conn.execute("DELETE FROM scenes WHERE id=? AND game_id=?", (chapter_id, gid))
     conn.execute("""
