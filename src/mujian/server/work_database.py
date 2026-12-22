@@ -24,11 +24,8 @@ def work_database_path(library_root: Path | str, game_id: str) -> Path:
     return Path(library_root).expanduser().resolve() / _safe_game_id(game_id) / WORK_DB_NAME
 
 
-_GAME_TABLES = (
-    "routes", "scenes", "characters", "character_aliases", "lines", "line_overrides",
-    "bookmarks", "reading_progress", "chapter_progress", "custom_scenes",
-    "speaker_stats", "timeline_buckets",
-)
+# 共享库保留目录、用户状态和轻量元数据；工作库只保存这个作品的重数据。
+_WORK_TABLES = ("lines", "speaker_stats", "timeline_buckets")
 
 
 def is_work_database(path: Path | str) -> bool:
@@ -67,9 +64,7 @@ def _copy_game(global_db: Path, game_id: str, target: Path) -> Dict[str, Any]:
         conn.executescript(SCHEMA)
         # 迁移期间按 FTS 原 rowid 复制，保证全文搜索与 line id 的关联不变。
         conn.execute("ATTACH DATABASE ? AS legacy", (global_db.as_posix(),))
-        conn.execute("INSERT INTO main.games SELECT * FROM legacy.games WHERE id=?", (game_id,))
-        conn.execute("INSERT OR IGNORE INTO main.game_catalog SELECT * FROM legacy.game_catalog WHERE game_id=?", (game_id,))
-        for table in _GAME_TABLES:
+        for table in _WORK_TABLES:
             conn.execute(f"INSERT INTO main.{table} SELECT * FROM legacy.{table} WHERE game_id=?", (game_id,))
         conn.execute(
             "INSERT INTO main.lines_fts(rowid,text,speaker_search) "
@@ -80,25 +75,16 @@ def _copy_game(global_db: Path, game_id: str, target: Path) -> Dict[str, Any]:
             "INSERT INTO main.analysis_cache SELECT * FROM legacy.analysis_cache "
             "WHERE substr(cache_key,1,length(?))=?", (game_id + "|", game_id + "|"),
         )
-        conn.execute(
-            "INSERT OR REPLACE INTO main.meta SELECT * FROM legacy.meta WHERE key=? OR key='last_rebind_report'",
-            ("library_import_stamp:" + game_id,),
-        )
         conn.execute("INSERT OR REPLACE INTO main.meta(key,value) VALUES('work_db_schema',?)", (str(WORK_DB_SCHEMA_VERSION),))
         conn.execute("INSERT OR REPLACE INTO main.meta(key,value) VALUES('work_db_game_id',?)", (game_id,))
         conn.execute("INSERT OR REPLACE INTO main.meta(key,value) VALUES('work_db_migrated_at',?)", (utcnow(),))
         conn.commit()
         conn.execute("DETACH DATABASE legacy")
-        counts = {
-            table: int(conn.execute(f"SELECT COUNT(*) FROM main.{table}").fetchone()[0])
-            for table in _GAME_TABLES
-        }
+        counts = {table: int(conn.execute(f"SELECT COUNT(*) FROM main.{table}").fetchone()[0]) for table in _WORK_TABLES}
         lines = int(conn.execute("SELECT COUNT(*) FROM main.lines").fetchone()[0])
         fts = int(conn.execute("SELECT COUNT(*) FROM main.lines_fts").fetchone()[0])
         if lines != fts:
             raise ValueError("迁移后 FTS 行数与台词数不一致")
-        if not conn.execute("SELECT 1 FROM main.games WHERE id=?", (game_id,)).fetchone():
-            raise ValueError("迁移后缺少作品记录")
         conn.close()
         tmp.replace(target)
         return {"game_id": game_id, "path": str(target), "lines": lines, "fts": fts, "counts": counts}

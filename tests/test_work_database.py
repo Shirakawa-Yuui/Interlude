@@ -41,8 +41,9 @@ class WorkDatabaseTests(unittest.TestCase):
             work = sqlite3.connect(target)
             try:
                 self.assertEqual(work.execute("SELECT text FROM lines").fetchone()[0], "测试台词文本")
-                self.assertEqual(work.execute("SELECT COUNT(*) FROM bookmarks").fetchone()[0], 1)
-                self.assertEqual(work.execute("SELECT COUNT(*) FROM line_overrides").fetchone()[0], 1)
+                # 收藏与台词修改属于共享库的用户状态，不复制到工作库。
+                self.assertEqual(work.execute("SELECT COUNT(*) FROM bookmarks").fetchone()[0], 0)
+                self.assertEqual(work.execute("SELECT COUNT(*) FROM line_overrides").fetchone()[0], 0)
                 self.assertEqual(work.execute("SELECT COUNT(*) FROM lines_fts WHERE lines_fts MATCH ?", ('"测试台词"',)).fetchone()[0], 1)
             finally:
                 work.close()
@@ -50,6 +51,8 @@ class WorkDatabaseTests(unittest.TestCase):
             original = sqlite3.connect(global_db)
             try:
                 self.assertEqual(original.execute("SELECT COUNT(*) FROM lines").fetchone()[0], 1)
+                self.assertEqual(original.execute("SELECT COUNT(*) FROM bookmarks").fetchone()[0], 1)
+                self.assertEqual(original.execute("SELECT COUNT(*) FROM line_overrides").fetchone()[0], 1)
             finally:
                 original.close()
             # 重复调用不覆盖已迁移文件。
