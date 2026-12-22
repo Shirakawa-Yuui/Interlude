@@ -868,7 +868,7 @@ onMounted(async () => {
     // 没有作品时默认进入清洗；有作品（含历史阅览记录）则进入对白并选中恢复 / 首个作品。
     mode.value = games.value.length ? 'dialogue' : 'clean'
   } catch (e) { bootError.value = errorMessage(e) }
-  finally { booting.value = false; void watchStartupRefresh() }
+  finally { booting.value = false; performance.mark('mujian:booted'); void watchStartupRefresh() }
 })
 onBeforeUnmount(() => {
   startupWatchStopped = true

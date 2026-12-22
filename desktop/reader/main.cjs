@@ -15,12 +15,16 @@ let baseUrl = ''
 let backendLog = []
 let shuttingDown = false
 let readerDataMigrationError = ''
+const startupProfile = process.env.MUJIAN_STARTUP_PROFILE === '1'
 
 // 轻量诊断日志：仅在设置了 MUJIAN_READER_LOG 时写入，不收集任何用户内容。
 const debugLogFile = process.env.MUJIAN_READER_LOG || ''
 function dbg(message) {
   if (!debugLogFile) return
   try { fs.appendFileSync(debugLogFile, `${new Date().toISOString()} ${message}\n`) } catch {}
+}
+function dbgProfile(message) {
+  if (startupProfile) dbg('profile ' + message)
 }
 dbg(`main start packaged=${app.isPackaged} exec=${process.execPath} runAsNode=${process.env.ELECTRON_RUN_AS_NODE || ''}`)
 process.on('uncaughtException', (e) => dbg('uncaughtException: ' + (e && e.stack || e)))
@@ -93,7 +97,7 @@ function waitForHealth(url, timeoutMs = 180000) {
     const tick = () => {
       const req = http.get(url + '/api/health', { timeout: 1500 }, (res) => {
         res.resume()
-        if (res.statusCode === 200) resolve()
+        if (res.statusCode === 200) { dbgProfile('backend healthy after ' + (Date.now() - started) + 'ms'); resolve() }
         else if (Date.now() - started > timeoutMs) reject(new Error('后端健康检查超时'))
         else setTimeout(tick, 250)
       })
@@ -145,6 +149,7 @@ function startBackend(port, dataDir) {
   args = args || []
   args.push('--host', '127.0.0.1', '--port', String(port), '--data-dir', dataDir)
   backend = spawn(cmd, args, { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  dbgProfile('backend spawned pid=' + backend.pid)
   const log = (chunk) => { backendLog.push(String(chunk)); if (backendLog.length > 80) backendLog = backendLog.slice(-80); if (!app.isPackaged) process.stdout.write(String(chunk)) }
   backend.stdout.on('data', log)
   backend.stderr.on('data', log)
@@ -180,14 +185,20 @@ async function createWindow() {
   startBackend(port, dataDir)
   baseUrl = `http://127.0.0.1:${port}`
   await waitForHealth(baseUrl)
+  dbgProfile('creating BrowserWindow')
   mainWindow = new BrowserWindow({
     width: 1440, height: 920, minWidth: 980, minHeight: 660, show: false,
     title: '幕间', backgroundColor: '#1e1f22', icon: path.join(__dirname, 'assets', 'icon.ico'),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   })
+  dbgProfile('BrowserWindow created')
   mainWindow.setMenuBarVisibility(false)
-  mainWindow.once('ready-to-show', () => { mainWindow.show() })
+  mainWindow.once('ready-to-show', () => { dbgProfile('ready-to-show'); mainWindow.show() })
   const contents = mainWindow.webContents
+  contents.on('did-start-loading', () => dbgProfile('did-start-loading'))
+  contents.on('dom-ready', () => dbgProfile('dom-ready'))
+  contents.on('did-finish-load', () => dbgProfile('did-finish-load'))
+  contents.on('did-fail-load', (_event, code, description) => dbgProfile(`did-fail-load ${code} ${description}`))
   const blockUntrustedNavigation = (event, url) => {
     if (!isTrustedAppUrl(url, baseUrl)) event.preventDefault()
   }
@@ -208,7 +219,40 @@ async function createWindow() {
   ))
   contents.on('will-attach-webview', (event) => event.preventDefault())
   mainWindow.on('closed', () => { mainWindow = null })
-  try { await mainWindow.loadURL(baseUrl) } catch (e) { dialog.showErrorBox('幕间启动失败', String(e) + '\n\n' + backendLog.slice(-6).join('')) }
+  dbgProfile('loadURL start')
+  try { await mainWindow.loadURL(baseUrl); dbgProfile('loadURL resolved') } catch (e) { dialog.showErrorBox('幕间启动失败', String(e) + '\n\n' + backendLog.slice(-6).join('')) }
+  if (startupProfile) {
+    const perfScript = `(() => {
+      const nav = performance.getEntriesByType('navigation')[0] || null
+      const resources = performance.getEntriesByType('resource')
+      const fonts = resources.filter((e) => /\\.woff2(?:$|[?#])/.test(e.name))
+      const mark = performance.getEntriesByName('mujian:booted')[0] || null
+      const faces = document.fonts ? Array.from(document.fonts) : []
+      const mb = (value) => Math.round(value / 1048576 * 10) / 10
+      return {
+        nowMs: Math.round(performance.now()),
+        dclMs: nav ? Math.round(nav.domContentLoadedEventEnd) : null,
+        loadMs: nav ? Math.round(nav.loadEventEnd) : null,
+        bootedMs: mark ? Math.round(mark.startTime) : null,
+        resources: resources.length,
+        resourceMB: mb(resources.reduce((a, e) => a + (e.encodedBodySize || 0), 0)),
+        fontRequests: fonts.length,
+        fontMB: mb(fonts.reduce((a, e) => a + (e.encodedBodySize || 0), 0)),
+        fontMaxMs: Math.round(Math.max(0, ...fonts.map((e) => e.duration))),
+        fontStatus: document.fonts ? document.fonts.status : null,
+        loadedFaces: faces.filter((f) => f.status === 'loaded').length,
+      }
+    })()`
+    const collect = async (label) => {
+      try {
+        const info = await contents.executeJavaScript(perfScript, true)
+        dbgProfile('renderer ' + label + ' ' + JSON.stringify(info))
+      } catch {}
+    }
+    void collect('at-loadURL-resolved')
+    setTimeout(() => { void collect('1000ms-after-loadURL') }, 1000)
+    setTimeout(() => { void collect('3000ms-after-loadURL') }, 3000)
+  }
 }
 
 app.whenReady().then(async () => {
