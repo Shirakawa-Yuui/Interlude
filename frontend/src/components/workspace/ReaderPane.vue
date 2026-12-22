@@ -898,7 +898,16 @@ async function onKey(e: KeyboardEvent) {
     if (key === 'e' && hasRange.value) { e.preventDefault(); void handleSceneAction(); return }
   }
   if (e.key === 'Escape') { cancelSelection(); fontPanel.value = null; return }
-  if (e.key === 'ArrowDown' || e.key === ']') {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    // 方向键只滚动正文；不要调用 jumpToUid()，否则会连带移动 activeUid/选区光标。
+    const el = scrollEl.value
+    if (!el) return
+    e.preventDefault()
+    const step = Math.max(48, Math.round(el.clientHeight * 0.08))
+    el.scrollTop += e.key === 'ArrowDown' ? step : -step
+    return
+  }
+  if (e.key === ']') {
     if (activeIndex.value < 0 && lines.value.length) {
       e.preventDefault(); await jumpToUid(lines.value[0].line_uid)
     } else if (activeIndex.value >= 0 && activeIndex.value < lines.value.length - 1) {
@@ -907,7 +916,7 @@ async function onKey(e: KeyboardEvent) {
       e.preventDefault(); await loadAfter()
       if (activeIndex.value >= 0 && activeIndex.value < lines.value.length - 1) await jumpToUid(lines.value[activeIndex.value + 1].line_uid)
     }
-  } else if ((e.key === 'ArrowUp' || e.key === '[') && activeIndex.value > 0) {
+  } else if (e.key === '[' && activeIndex.value > 0) {
     e.preventDefault(); await jumpToUid(lines.value[activeIndex.value - 1].line_uid)
   }
 }

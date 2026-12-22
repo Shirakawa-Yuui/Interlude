@@ -274,6 +274,12 @@ class V12Tests(unittest.TestCase):
         self.assertIn("progressByChapter.value = { ...progressByChapter.value, [sceneId]: lineUid }", workspace)
         self.assertIn("scrollToReadingAnchor(targetLine.line_uid)", reader)
 
+    def test_arrow_keys_only_scroll_reader(self):
+        reader = (ROOT / "frontend" / "src" / "components" / "workspace" / "ReaderPane.vue").read_text(encoding="utf-8")
+        self.assertIn("if (e.key === 'ArrowDown' || e.key === 'ArrowUp')", reader)
+        self.assertNotIn("e.key === 'ArrowDown' || e.key === ']'", reader)
+        self.assertIn("el.scrollTop += e.key === 'ArrowDown' ? step : -step", reader)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

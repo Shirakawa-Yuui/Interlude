@@ -296,6 +296,7 @@ async function createWindow() {
         folder: document.querySelector('.game-overview h1')?.textContent?.trim() || null,
         scrollTop: scroller ? Math.round(scroller.scrollTop) : null,
         anchorUid: hit?.closest('[data-line-uid]')?.getAttribute('data-line-uid') || null,
+        activeUid: document.querySelector('.reader-line.is-active')?.getAttribute('data-line-uid') || null,
       }
     })()`
     const collect = async (label) => {
