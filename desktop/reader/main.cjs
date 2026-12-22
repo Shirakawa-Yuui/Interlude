@@ -181,10 +181,9 @@ function stopBackend() {
 function createLoadingWindow() {
   const win = new BrowserWindow({
     width: 420, height: 250, useContentSize: true, show: false,
-    resizable: false, maximizable: false, fullscreenable: false,
-    title: '幕间', backgroundColor: '#f4f3ef', icon: path.join(__dirname, 'assets', 'icon.ico'),
-    titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#f4f3ef', symbolColor: '#5f6370', height: 36 },
+    frame: false, transparent: true, backgroundColor: '#00000000',
+    resizable: false, maximizable: false, minimizable: false, fullscreenable: false,
+    title: '幕间', icon: path.join(__dirname, 'assets', 'icon.ico'),
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
   })
   splashWindow = win
