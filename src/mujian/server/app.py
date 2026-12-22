@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import sqlite3
@@ -106,6 +106,11 @@ from .work_database import (
 _KINDS = {"dialogue", "narration", "choice", "system"}
 _COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
+_SPA_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
+    "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
 
 
 def _download(content: str, media_type: str, filename: str) -> Response:
@@ -121,6 +126,66 @@ def _manifest(conn, game_id: str) -> Dict[str, Any]:
     if not row:
         return {}
     return jload(row["manifest_json"], {})
+
+
+_MAX_SOURCE_FILE_BYTES = 8 * 1024 * 1024
+_MAX_SOURCE_CONTEXT_LINES = 80
+
+
+def _safe_source_context(
+    library_root: Path, game_id: str, source_path: Any, start_line: Any, end_line: Any
+) -> List[Dict[str, Any]]:
+    """只从 library/<game_id>/ 标准包副本内读取受限的原句上下文。
+
+    manifest 的 dir_path 与 source_path 都是不可信包字段：读取根始终取服务端
+    管理的库副本目录，拒绝绝对路径、盘符/UNC、ADS、NUL 与 ..，并在 resolve()
+    后再次确认仍位于作品目录内。超限文件退回到 textpack 自带的 raw_text。
+    """
+    raw_path = str(source_path or "")
+    if not raw_path or "\x00" in raw_path or "\n" in raw_path or "\r" in raw_path:
+        return []
+    normalized = raw_path.replace("\\", "/")
+    if normalized.startswith("/") or normalized.startswith("//") or ":" in normalized:
+        return []
+    if PureWindowsPath(raw_path).drive or PureWindowsPath(raw_path).is_absolute():
+        return []
+    parts = [p for p in normalized.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return []
+    root = (Path(library_root) / str(game_id)).resolve()
+    try:
+        candidate = root.joinpath(*parts).resolve()
+    except (OSError, RuntimeError):
+        return []
+    if candidate != root and root not in candidate.parents:
+        return []
+    try:
+        if not candidate.is_file() or candidate.stat().st_size > _MAX_SOURCE_FILE_BYTES:
+            return []
+        try:
+            start = int(start_line or 1)
+        except (TypeError, ValueError):
+            start = 1
+        try:
+            end = int(end_line or start)
+        except (TypeError, ValueError):
+            end = start
+        start = max(1, start)
+        end = max(start, end)
+        first = max(1, start - 5)
+        last_requested = end + 5
+        last_cap = first + _MAX_SOURCE_CONTEXT_LINES - 1
+        out: List[Dict[str, Any]] = []
+        with candidate.open("r", encoding="utf-8", errors="replace") as fh:
+            for line_no, raw in enumerate(fh, 1):
+                if line_no < first:
+                    continue
+                if line_no > last_cap or line_no > last_requested:
+                    break
+                out.append({"line_no": line_no, "text": raw.rstrip("\r\n")})
+        return out
+    except (OSError, ValueError, TypeError):
+        return []
 
 
 def _require_game(conn, game_id: str):
@@ -380,6 +445,17 @@ def create_app(
         finally:
             if guarded:
                 switch_gate.leave()
+
+    @app.middleware("http")
+    async def browser_security_headers(request, call_next):
+        """给 SPA 与静态资源加 CSP / nosniff；不干扰 /docs、/openapi 与 /api JSON。"""
+        response = await call_next(request)
+        path = request.url.path
+        if not path.startswith("/api/") and not path.startswith("/docs") and path not in ("/redoc", "/openapi.json"):
+            response.headers.setdefault("Content-Security-Policy", _SPA_CSP)
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
 
     def get_conn() -> Iterator[Any]:
         conn = connect(app.state.db_file)
@@ -878,17 +954,10 @@ def create_app(
         line_data = fetch_line_public(conn, line_uid)
         if line_data is not None and not line_data.get("raw_context"):
             fallback_context = []
-            try:
-                game_row = conn.execute("SELECT dir_path FROM games WHERE id=?", (gid,)).fetchone()
-                source_path = str(line_data.get("source_path") or "")
-                if game_row and game_row["dir_path"] and source_path:
-                    raw_file = Path(game_row["dir_path"]) / source_path
-                    raw_lines = raw_file.read_text(encoding="utf-8", errors="replace").splitlines()
-                    first = max(1, int(line_data.get("source_line_start") or 1) - 5)
-                    last = min(len(raw_lines), int(line_data.get("source_line_end") or line_data.get("source_line_start") or 1) + 5)
-                    fallback_context = [{"line_no": i, "text": raw_lines[i - 1]} for i in range(first, last + 1)]
-            except OSError:
-                fallback_context = []
+            fallback_context = _safe_source_context(
+                app.state.library_root, gid, line_data.get("source_path"),
+                line_data.get("source_line_start"), line_data.get("source_line_end"),
+            )
             if not fallback_context and line_data.get("raw_text"):
                 start = int(line_data.get("source_line_start") or 0)
                 for offset, raw in enumerate(str(line_data["raw_text"]).split("\n")):
@@ -951,17 +1020,6 @@ def create_app(
             "warnings": manifest.get("warnings") or [],
             "report_available": bool(conn.execute("SELECT source_dir FROM games WHERE id=?", (game_id,)).fetchone()["source_dir"]),
         }
-
-    @app.get("/api/games/{game_id}/report")
-    def game_report(game_id: str, conn=Depends(get_conn)):
-        row = _require_game(conn, game_id)
-        source_dir = row["source_dir"]
-        if not source_dir:
-            raise HTTPException(status_code=404, detail="作品缺少文本包来源，无法打开质量报告")
-        report = Path(source_dir) / "report.html"
-        if not report.exists():
-            raise HTTPException(status_code=404, detail="质量报告文件不存在，请运行 clean report")
-        return FileResponse(str(report), media_type="text/html; charset=utf-8")
 
     def _after_review_change(conn, game_id: str) -> None:
         rebuild_fts_for_game(conn, game_id)

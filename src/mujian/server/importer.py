@@ -344,13 +344,16 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
     g = manifest["game"]
     game_id = str(g["id"])
     now = utcnow()
+    # dir_path 只记录服务端实际解析到的库内副本目录。manifest.game.dir_path 是包内
+    # 不可信字段（曾可指向任意本机目录），永远不写入数据库。
+    actual_dir = str(p)
     existing = conn.execute("SELECT * FROM games WHERE id=?", (game_id,)).fetchone()
     # 若 dir_path 被另一个 game_id 占用，保留已有行并明确报错，绝不覆盖其他作品。
     dir_conflict = conn.execute(
-        "SELECT id FROM games WHERE dir_path=? AND id<>?", (g.get("dir_path"), game_id)
+        "SELECT id FROM games WHERE dir_path=? AND id<>?", (actual_dir, game_id)
     ).fetchone()
     if dir_conflict:
-        raise ValueError(f"目录 {g.get('dir_path')} 已关联作品 {dir_conflict['id']}，请先人工确认后再导入。")
+        raise ValueError(f"目录 {actual_dir} 已关联作品 {dir_conflict['id']}，请先人工确认后再导入。")
     if existing:
         conn.execute(
             """
@@ -359,7 +362,7 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
             WHERE id=?
             """,
             (
-                g.get("dir_path") or existing["dir_path"],
+                actual_dir,
                 g.get("slug") or existing["slug"],
                 g.get("developer") or "",
                 g.get("protagonist_id"),
@@ -382,7 +385,7 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
-                game_id, g.get("dir_path") or str(p), display_name, g.get("slug"), json.dumps(g.get("aliases") or [], ensure_ascii=False),
+                game_id, actual_dir, display_name, g.get("slug"), json.dumps(g.get("aliases") or [], ensure_ascii=False),
                 g.get("developer") or "", g.get("protagonist_id"), g.get("protagonist_name"), str(p), now, now, now,
                 json.dumps(manifest, ensure_ascii=False),
             ),

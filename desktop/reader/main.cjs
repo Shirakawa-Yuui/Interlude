@@ -6,6 +6,7 @@ const net = require('node:net')
 const http = require('node:http')
 const { migratePortableData, migrateReaderData } = require('./dataMigration.cjs')
 const { createUpdateService } = require('./updater-core.cjs')
+const { isTrustedAppUrl, isAllowedExternalUrl, isAllowedPermission } = require('./security.cjs')
 
 let backend = null
 let mainWindow = null
@@ -158,7 +159,26 @@ async function createWindow() {
   })
   mainWindow.setMenuBarVisibility(false)
   mainWindow.once('ready-to-show', () => { mainWindow.show() })
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/i.test(url)) shell.openExternal(url); return { action: 'deny' } })
+  const contents = mainWindow.webContents
+  const blockUntrustedNavigation = (event, url) => {
+    if (!isTrustedAppUrl(url, baseUrl)) event.preventDefault()
+  }
+  contents.on('will-navigate', blockUntrustedNavigation)
+  contents.on('will-redirect', blockUntrustedNavigation)
+  contents.setWindowOpenHandler(({ url }) => {
+    if (isAllowedExternalUrl(url)) void shell.openExternal(url)
+    return { action: 'deny' }
+  })
+  const allowPermission = (webContents, permission, requestingUrl) => (
+    webContents === contents && isAllowedPermission(permission, requestingUrl, baseUrl)
+  )
+  contents.session.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    callback(allowPermission(webContents, permission, details && details.requestingUrl))
+  })
+  contents.session.setPermissionCheckHandler((webContents, permission, requestingOrigin) => (
+    allowPermission(webContents, permission, requestingOrigin)
+  ))
+  contents.on('will-attach-webview', (event) => event.preventDefault())
   mainWindow.on('closed', () => { mainWindow = null })
   try { await mainWindow.loadURL(baseUrl) } catch (e) { dialog.showErrorBox('幕间启动失败', String(e) + '\n\n' + backendLog.slice(-6).join('')) }
 }
@@ -177,7 +197,10 @@ app.whenReady().then(async () => {
       const updateConfig = JSON.parse(fs.readFileSync(path.join(process.resourcesPath, 'update-config.json'), 'utf8'))
       const repository = String(updateConfig.repository || '')
       if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) repositoryUrl = `https://github.com/${repository}`
-      const manifestUrl = process.env.MUJIAN_UPDATE_MANIFEST_URL || `https://github.com/${repository}/releases/latest/download/${updateConfig.manifest_asset || 'latest.json'}`
+      if (!isAllowedExternalUrl(repositoryUrl)) repositoryUrl = 'https://github.com/Shirakawa-Yuui/Interlude'
+      // 生产包不接受环境变量改写更新清单地址（开发模式仍可用于本地联调）。
+      const manifestOverride = app.isPackaged ? '' : (process.env.MUJIAN_UPDATE_MANIFEST_URL || '')
+      const manifestUrl = manifestOverride || `https://github.com/${repository}/releases/latest/download/${updateConfig.manifest_asset || 'latest.json'}`
       updateService = createUpdateService({
         currentVersion: app.getVersion(),
         manifestUrl,
@@ -204,13 +227,25 @@ app.whenReady().then(async () => {
     lastDialogDir = dir
     try { fs.mkdirSync(app.getPath('userData'), { recursive: true }); fs.writeFileSync(dialogStateFile(), JSON.stringify({ lastDir: dir }), 'utf8') } catch {}
   }
-  ipcMain.handle('mujian:pick-folder', async (_event, title) => {
+  const trustedSender = (event) => Boolean(
+    mainWindow && !mainWindow.isDestroyed()
+    && event && event.sender === mainWindow.webContents
+    && event.senderFrame
+    && isTrustedAppUrl(event.senderFrame.url, baseUrl)
+  )
+  const handleTrusted = (channel, handler) => {
+    ipcMain.handle(channel, (event, ...args) => {
+      if (!trustedSender(event)) throw new Error('拒绝来自不受信任页面的请求')
+      return handler(...args)
+    })
+  }
+  handleTrusted('mujian:pick-folder', async (title) => {
     const res = await dialog.showOpenDialog(mainWindow, { title: title || '选择标准包目录', defaultPath: dialogDefaultPath(), properties: ['openDirectory'] })
     if (res.canceled || !res.filePaths.length) return null
     rememberDialogDir(res.filePaths[0])
     return res.filePaths[0]
   })
-  ipcMain.handle('mujian:pick-file', async (_event, title, filters) => {
+  handleTrusted('mujian:pick-file', async (title, filters) => {
     const res = await dialog.showOpenDialog(mainWindow, {
       title: title || '选择文件', defaultPath: dialogDefaultPath(), properties: ['openFile'],
       filters: Array.isArray(filters) && filters.length ? filters : [{ name: 'JSON', extensions: ['json'] }],
@@ -219,13 +254,17 @@ app.whenReady().then(async () => {
     rememberDialogDir(path.dirname(res.filePaths[0]))
     return res.filePaths[0]
   })
-  ipcMain.handle('mujian:app-info', () => ({
+  handleTrusted('mujian:app-info', () => ({
     version: app.getVersion(), platform: process.platform, desktop: true,
     dataDir: app.isPackaged ? path.join(path.dirname(process.execPath), 'InterludeData', 'reader-data') : path.resolve(__dirname, '..', '..', 'data'),
   }))
   const unavailable = () => { throw new Error('仅桌面安装版支持检查更新') }
-  ipcMain.handle('mujian:update-check', () => updateService ? updateService.checkUpdate() : unavailable())
-  ipcMain.handle('mujian:open-repository', async () => { await shell.openExternal(repositoryUrl); return true })
+  handleTrusted('mujian:update-check', () => updateService ? updateService.checkUpdate() : unavailable())
+  handleTrusted('mujian:open-repository', async () => {
+    if (!isAllowedExternalUrl(repositoryUrl)) throw new Error('仓库地址不受信任')
+    await shell.openExternal(repositoryUrl)
+    return true
+  })
   try { await createWindow(); dbg('createWindow resolved') } catch (e) {
     dbg('createWindow failed: ' + (e && e.stack || e))
     dialog.showErrorBox('幕间启动失败', String(e) + '\n\n' + backendLog.slice(-10).join('')); app.quit()

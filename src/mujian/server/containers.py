@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
 import shutil
+import uuid
 import zipfile
 
 SCT_SUFFIX = ".sct"
@@ -14,13 +15,16 @@ class ContainerError(ValueError):
     pass
 
 
-def write_directory_zip(src_dir: Path | str, dest_file: Path | str, arc_prefix: str = "") -> Path:
+def write_directory_zip(
+    src_dir: Path | str, dest_file: Path | str, arc_prefix: str = "", *, overwrite: bool = False
+) -> Path:
     src = Path(src_dir).resolve()
     dest = Path(dest_file)
+    if dest.exists() and not overwrite:
+        raise ContainerError(f"目标文件已存在，拒绝覆盖：{dest.name}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(dest.name + ".tmp")
-    if tmp.exists():
-        tmp.unlink()
+    # 唯一临时文件名，避免固定的 .tmp 名称被预先放置的文件干扰或删除。
+    tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
     try:
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for p in sorted(src.rglob("*")):
@@ -28,6 +32,8 @@ def write_directory_zip(src_dir: Path | str, dest_file: Path | str, arc_prefix: 
                     continue
                 relative = p.relative_to(src).as_posix()
                 zf.write(p, f"{arc_prefix.strip('/')}/{relative}" if arc_prefix.strip('/') else relative)
+        if dest.exists() and not overwrite:
+            raise ContainerError(f"目标文件已存在，拒绝覆盖：{dest.name}")
         tmp.replace(dest)
     finally:
         if tmp.exists():

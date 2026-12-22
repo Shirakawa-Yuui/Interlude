@@ -110,6 +110,8 @@ function renderChart() {
   const surface = css.getPropertyValue('--surface').trim() || '#ffffff'
   const tooltip = {
     backgroundColor: surface, borderColor: border, borderWidth: 1, padding: [8, 11],
+    // richText 由 ECharts 用 canvas 绘制，不写 DOM HTML；formatter 只能返回纯文本。
+    renderMode: 'richText',
     textStyle: { color: text, fontSize: 11, fontFamily: 'Noto Sans SC, Microsoft YaHei UI, sans-serif' },
     extraCssText: 'border-radius:7px;box-shadow:0 8px 28px rgba(20,24,32,.16);',
   }
@@ -134,7 +136,12 @@ function renderChart() {
         ...tooltip, trigger: 'axis', axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(110,89,210,.06)' } },
         formatter: (p: any) => {
           const x = Array.isArray(p) ? p[0] : p; const i = x.dataIndex; const b = d.timeline.buckets[i]
-          return `<div style="font-weight:600;margin-bottom:3px">${sp.name} · ${bLabel(i)}</div><div style="color:${muted};font-size:10px;margin-bottom:4px">${rawRange(i)}</div><div style="font-size:18px;font-weight:650">${x.value.toLocaleString()} <span style="font-size:10px;font-weight:400;color:${muted}">${chars ? '字' : '句'}</span></div>`
+          const value = Number(x.value)
+          return [
+            `${sp.name} · ${bLabel(i)}`,
+            rawRange(i),
+            `${Number.isFinite(value) ? value.toLocaleString() : String(x.value ?? '')} ${chars ? '字' : '句'}`,
+          ].join('\n')
         },
       },
       xAxis: { type: 'category', data: labels, axisTick: { show: false }, axisLine: { lineStyle: { color: border } }, axisLabel: { color: muted, fontSize: 9.5, margin: 9 } },
@@ -163,7 +170,11 @@ function renderChart() {
         formatter: (params: any) => {
           const arr = Array.isArray(params) ? params : [params]; const i = Number(arr[0].dataIndex); const p = points[i]
           const unit = slideMode.value === 'abs' ? (chars ? ' 字' : ' 句') : slideMode.value === 'share' ? '%' : chars ? ' 字/百字' : ' 句/百句'
-          return `<div style="min-width:170px"><div style="font-weight:600;margin-bottom:3px">进度 ${p.center_percent.toFixed(1)}% · 窗口 ${p.line_count} 句</div><div style="color:${muted};font-size:10px;margin-bottom:5px">${rawRange(0).split('–')[0] ? '' : ''}滑动窗口内各角色</div>${arr.slice(0, 8).map((x: any) => `<div style="display:flex;justify-content:space-between;gap:16px"><span>${x.marker}${x.seriesName}</span><b>${Number(x.value).toFixed(slideMode.value === 'abs' ? 0 : 1)}${unit}</b></div>`).join('')}</div>`
+          return [
+            `进度 ${Number(p.center_percent).toFixed(1)}% · 窗口 ${p.line_count} 句`,
+            '滑动窗口内各角色',
+            ...arr.slice(0, 8).map((x: any) => `• ${String(x.seriesName ?? '')}  ${Number(x.value).toFixed(slideMode.value === 'abs' ? 0 : 1)}${unit}`),
+          ].join('\n')
         } },
       xAxis: { type: 'category', boundaryGap: false, data: points.map((p) => `${p.center_percent.toFixed(0)}%`), axisTick: { show: false }, axisLine: { lineStyle: { color: border } }, axisLabel: { color: muted, fontSize: 9, margin: 8, interval: Math.max(0, Math.floor(points.length / 7) - 1) } },
       yAxis: { type: 'value', splitLine: { lineStyle: { color: border, type: [3, 4], opacity: .55 } }, axisLabel: { color: faint, fontSize: 9, formatter: (v: number) => `${v}${slideMode.value === 'abs' ? '' : '%'}` }, axisLine: { show: false } },
@@ -184,7 +195,11 @@ function renderChart() {
       animationDuration: 350, grid: { ...grid, bottom: 52 },
       tooltip: { ...tooltip, trigger: 'axis', formatter: (params: any) => {
         const arr = Array.isArray(params) ? params : [params]; const i = Number(arr[0].dataIndex)
-        return `<div style="min-width:175px"><div style="font-weight:600;margin-bottom:3px">${bLabel(i)} · ${rawRange(i)}</div>${arr.slice().reverse().filter((x: any) => Number(x.value) > 0).slice(0, 10).map((x: any) => `<div style="display:flex;justify-content:space-between;gap:16px"><span>${x.marker}${x.seriesName}</span><b>${Number(x.value).toFixed(1)}%</b></div>`).join('')}</div>`
+        return [
+          `${bLabel(i)} · ${rawRange(i)}`,
+          ...arr.slice().reverse().filter((x: any) => Number(x.value) > 0).slice(0, 10)
+            .map((x: any) => `• ${String(x.seriesName ?? '')}  ${Number(x.value).toFixed(1)}%`),
+        ].join('\n')
       } },
       legend: { type: 'scroll', bottom: 0, left: 'center', icon: 'roundRect', itemWidth: 9, itemHeight: 4, textStyle: { color: muted, fontSize: 9.5 }, pageTextStyle: { color: faint, fontSize: 9 } },
       xAxis: { type: 'category', boundaryGap: false, data: labels, axisTick: { show: false }, axisLine: { lineStyle: { color: border } }, axisLabel: { color: muted, fontSize: 9.5, margin: 8 } },

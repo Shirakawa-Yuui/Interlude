@@ -367,8 +367,13 @@ def clean_directory(
     game_id = _game_id(root)
     route_id = f"{game_id}:route:main"
     name = display_name or str((profile.data.get("game") or {}).get("display_name") or root.name)
-    out_slug = slug or slugify(str((profile.data.get("game") or {}).get("slug") or name), fallback=slugify(root.name))
-    out_dir = Path(out_root).expanduser().resolve() / out_slug
+    default_slug = slugify(str((profile.data.get("game") or {}).get("slug") or name), fallback=slugify(root.name))
+    # slug 可能来自客户端；在真正建目录前统一 slugify 并再次确认路径没有逃出 out_root。
+    out_slug = slugify(str(slug), fallback=default_slug) if slug else default_slug
+    out_root_resolved = Path(out_root).expanduser().resolve()
+    out_dir = (out_root_resolved / out_slug).resolve()
+    if out_dir == out_root_resolved or out_root_resolved not in out_dir.parents:
+        raise CleanError("清洗输出目录不安全，已拒绝写入")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     engine = parse_documents(docs, profile, game_id=game_id, route_id=route_id, route_name="本篇")

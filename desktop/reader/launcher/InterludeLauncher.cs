@@ -45,7 +45,6 @@ namespace Interlude
                 var start = new ProcessStartInfo
                 {
                     FileName = coreExe,
-                    Arguments = "--no-sandbox",
                     WorkingDirectory = exeDir,
                     UseShellExecute = false,
                     CreateNoWindow = true

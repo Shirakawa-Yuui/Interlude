@@ -31,7 +31,7 @@ Windows 版可从本仓库的 Releases 页面下载。解压后运行 `Interlude
 
 - Windows 10/11 x64
 - Python 3.10+
-- Node.js 20+ 与 npm
+- Node.js 22.12+ 与 npm（Electron 45 与 @electron/packager 20 的要求）
 
 ## 本地开发
 

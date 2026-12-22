@@ -1,4 +1,5 @@
-import packager from '@electron/packager'
+// @electron/packager 20 改为纯 ESM 命名导出，不再有 default export。
+import { packager } from '@electron/packager'
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -32,7 +33,7 @@ const appPaths = await packager({
   overwrite: true,
   asar: false,
   icon: appIcon,
-  // 离线重建时可显式指定包含 electron-v33.4.11-win32-x64.zip 的目录，避免网络不可达时下载失败。
+  // 离线重建时可显式指定包含对应 Electron 版本 win32-x64 zip 的目录，避免网络不可达时下载失败。
   ...(process.env.ELECTRON_ZIP_DIR ? { electronZipDir: process.env.ELECTRON_ZIP_DIR } : {}),
   prune: true,
   ignore: [/^\/release($|\/)/, /^\/scripts($|\/)/, /^\/launcher($|\/)/, /^\/node_modules($|\/)/, /^\/package-lock\.json$/],

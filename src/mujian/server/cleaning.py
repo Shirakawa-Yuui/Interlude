@@ -367,6 +367,10 @@ def run_cleaning(conn, data_root: Path | str, library_root: Path | str, config_r
                     out_path = Path(str(out_path) + ".sct")
                 if out_path.exists() and out_path.is_dir():
                     raise CleaningError("输出路径是一个文件夹，请指定 .sct 文件名")
+                if not out_path.parent.is_dir():
+                    raise CleaningError("输出位置不存在，请选择已存在的文件夹")
+                if out_path.exists():
+                    raise CleaningError("输出文件已存在，请换一个新文件名，避免覆盖现有文件")
                 temp_parent = Path(data_root) / "cleaning-staging" / f"single-{uuid.uuid4().hex[:10]}"
                 temp_parent.mkdir(parents=True, exist_ok=True)
                 try:
@@ -390,7 +394,8 @@ def run_cleaning(conn, data_root: Path | str, library_root: Path | str, config_r
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
             staging_parent = Path(data_root) / "cleaning-staging" / f"{stamp}-{uuid.uuid4().hex[:8]}"
             staging_parent.mkdir(parents=True, exist_ok=True)
-            run_slug = slug_raw or slugify(display_name, fallback=slugify(input_dir.name, fallback="cleaned"))
+            # 客户端 slug 不能直接作为目录名：统一 slugify 后再交给 clean_directory。
+            run_slug = slugify(slug_raw or display_name, fallback=slugify(input_dir.name, fallback="cleaned"))
             try:
                 result = clean_directory(
                     input_dir, staging_parent, rulepack=rp, display_name=display_name, slug=run_slug, recursive=False,
