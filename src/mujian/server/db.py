@@ -24,7 +24,9 @@ CREATE TABLE IF NOT EXISTS games (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     imported_at TEXT NOT NULL,
-    manifest_json TEXT
+    manifest_json TEXT,
+    -- v2 派生索引（custom_scene_index / bookmark_line_cache）的失效版本。
+    content_revision INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS game_catalog (
@@ -222,6 +224,44 @@ CREATE TABLE IF NOT EXISTS analysis_cache (
 );
 CREATE INDEX IF NOT EXISTS idx_custom_scenes_game ON custom_scenes(game_id, pinned, updated_at);
 
+-- v2 跨作品读模型：场景的几何/统计摘要。工作库里的 lines 仍是唯一事实来源，
+-- 本表由 read_indexes 按 content_revision 懒刷新，供场景栏和 /api/overview 使用。
+CREATE TABLE IF NOT EXISTS custom_scene_index (
+    scene_id TEXT PRIMARY KEY,
+    game_id TEXT NOT NULL,
+    content_revision INTEGER NOT NULL DEFAULT 0,
+    valid INTEGER NOT NULL DEFAULT 0,
+    anchor_message TEXT NOT NULL DEFAULT '',
+    start_gidx INTEGER,
+    end_gidx INTEGER,
+    start_scene_id TEXT,
+    end_scene_id TEXT,
+    detail_line_count INTEGER NOT NULL DEFAULT 0,
+    char_count INTEGER NOT NULL DEFAULT 0,
+    top_speakers TEXT NOT NULL DEFAULT '[]',
+    start_line_json TEXT,
+    end_line_json TEXT,
+    total_lines INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_custom_scene_index_game ON custom_scene_index(game_id);
+
+-- v2 跨作品收藏栏：被收藏台词的只读快照（line_json 为空表示锚点待确认）。
+CREATE TABLE IF NOT EXISTS bookmark_line_cache (
+    line_uid TEXT PRIMARY KEY,
+    game_id TEXT NOT NULL,
+    content_revision INTEGER NOT NULL DEFAULT 0,
+    gidx INTEGER,
+    text TEXT NOT NULL DEFAULT '',
+    kind TEXT,
+    speaker_id TEXT,
+    raw_speaker TEXT,
+    scene_id TEXT,
+    line_json TEXT,
+    updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_bookmark_line_cache_game ON bookmark_line_cache(game_id);
+
 CREATE TABLE IF NOT EXISTS speaker_stats (
     game_id TEXT NOT NULL,
     scope_type TEXT NOT NULL,
@@ -308,6 +348,8 @@ def init_db(db_path: Path | str) -> None:
         game_cols = {r[1] for r in conn.execute("PRAGMA table_info(games)").fetchall()}
         if "is_pinned" not in game_cols:
             conn.execute("ALTER TABLE games ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
+        if "content_revision" not in game_cols:
+            conn.execute("ALTER TABLE games ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 0")
         # v2 的轻量作品摘要：让 /api/games、/api/overview 不再逐部打开工作库。
         # 旧目录行没有这些列，补列后标记为近似值，交给后台维护重新统计。
         catalog_cols = {r[1] for r in conn.execute("PRAGMA table_info(game_catalog)").fetchall()}

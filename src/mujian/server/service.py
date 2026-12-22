@@ -15,6 +15,11 @@ from .analytics import ScopeError, compute_speaker_stats, resolve_scope
 from .db import utcnow
 from .importer import fallback_for_line
 from .store import LibraryStore, game_conn, shared_conn
+from .read_indexes import (
+    bookmark_count_in_range,
+    ensure_bookmark_line_cache,
+    ensure_scene_indexes,
+)
 
 
 def jload(value: Any, default: Any) -> Any:
@@ -80,6 +85,13 @@ def _lookup_games(conn: sqlite3.Connection, game_ids: Optional[Sequence[str]] = 
     else:
         rows = conn.execute("SELECT * FROM games").fetchall()
     return {str(r["id"]): dict(r) for r in rows}
+
+
+def _lookup_chunked(fn, conn: sqlite3.Connection, game_ids: Sequence[str]):
+    out = {}
+    for start in range(0, len(game_ids), 500):
+        out.update(fn(conn, list(game_ids[start:start + 500])))
+    return out
 
 
 def line_public(
@@ -490,9 +502,110 @@ def _custom_bounds(source: Any, scene: Any) -> Optional[Tuple[int, int]]:
     return (sg, int(row["m"])) if row and row["m"] is not None else None
 
 
+def _cached_custom_scene_public(store: LibraryStore, d: Dict[str, Any], idx: Dict[str, Any]) -> Dict[str, Any]:
+    """v2 场景详情：从共享库的场景摘要/台词快照组装，不再打开工作库。"""
+    shared = store.shared
+    gid = str(d["game_id"])
+    chars = _lookup_chars(shared, [gid])
+    scenes = _lookup_scenes(shared, [gid])
+    games = _lookup_games(shared, [gid])
+    base: Dict[str, Any] = {
+        "id": d["id"],
+        "game_id": gid,
+        "name": d["name"],
+        "note": d["note"] or "",
+        "tags": jload(d.get("tags"), []),
+        "color": d["color"] or "#c15f3f",
+        "pinned": bool(d["pinned"]),
+        "start_line_uid": d["start_line_uid"],
+        "end_line_uid": d["end_line_uid"],
+        "end_scope": d["end_scope"],
+        "start_fallback": jload(d.get("start_fallback"), None),
+        "end_fallback": jload(d.get("end_fallback"), None),
+        "anchor_status": d.get("anchor_status") or "ok",
+        "valid": False,
+        "anchor_message": "",
+        "line_count": 0,
+        "char_count": 0,
+        "top_speakers": [],
+        "bookmark_count": 0,
+        "range": None,
+        "range_label": "",
+        "created_at": d["created_at"],
+        "updated_at": d["updated_at"],
+    }
+    if not bool(idx.get("valid")):
+        base["anchor_message"] = str(idx.get("anchor_message") or "")
+        start_raw = jload(idx.get("start_line_json"), None)
+        base["range"] = {
+            "start_line": line_public(start_raw, chars, scenes, games) if start_raw else None,
+            "end_line": None,
+        }
+        base["range_label"] = "锚点待确认"
+        return base
+    start_raw = jload(idx.get("start_line_json"), None)
+    end_raw = jload(idx.get("end_line_json"), None) if d.get("end_line_uid") else None
+    base["valid"] = True
+    base["line_count"] = int(idx.get("detail_line_count") or 0)
+    base["char_count"] = int(idx.get("char_count") or 0)
+    top_out = []
+    for item in jload(idx.get("top_speakers"), []):
+        cid = str(item.get("character_id"))
+        ch = chars.get((gid, cid)) or {}
+        top_out.append({
+            "character_id": cid,
+            "name": ch.get("name") or cid,
+            "color": ch.get("color") or "#7c8b82",
+            "line_count": int(item.get("line_count") or 0),
+            "share": float(item.get("share") or 0.0),
+        })
+    base["top_speakers"] = top_out
+    base["bookmark_count"] = bookmark_count_in_range(store, gid, idx.get("start_gidx"), idx.get("end_gidx"))
+    start_pub = line_public(start_raw, chars, scenes, games) if start_raw else None
+    end_pub = line_public(end_raw, chars, scenes, games) if end_raw else None
+    start_scene = scenes.get(str(start_raw["scene_id"])) if start_raw else {}
+    end_scene = scenes.get(str(end_raw["scene_id"])) if end_raw else {}
+
+    def position(line: Any, scene: Dict[str, Any]) -> str:
+        name = scene.get("name") or ""
+        total = max(1, int(scene.get("line_count") or 1))
+        pct = round(int(line["order_in_scene"]) / total * 100, 1)
+        pct_text = f"{pct:.1f}".rstrip("0").rstrip(".")
+        return f"{name} {pct_text}%"
+
+    if start_raw:
+        start_label = position(start_raw, start_scene or {})
+        if end_raw:
+            end_label = position(end_raw, end_scene or {})
+        elif str(d.get("end_scope")) == "game":
+            end_label = "作品末尾"
+        else:
+            end_label = f"{start_scene.get('name') or ''} 末尾"
+        base["range_label"] = f"{start_label} → {end_label}"
+        base["range"] = {
+            "start_label": start_label,
+            "end_label": end_label,
+            "start_line": start_pub,
+            "end_line": end_pub,
+            "start_percent": float(start_label.rsplit(" ", 1)[-1].rstrip("%")) if start_label.endswith("%") else 0.0,
+            "end_percent": float(end_label.rsplit(" ", 1)[-1].rstrip("%")) if end_label.endswith("%") else 100.0,
+            "start_gidx": int(start_raw["gidx"]),
+            "end_gidx": int(idx["end_gidx"]) if idx.get("end_gidx") is not None else None,
+        }
+    return base
+
+
 def custom_scene_public(source: Any, row: Any) -> Dict[str, Any]:
     d = dict(row)
     gid = str(d["game_id"])
+    if isinstance(source, LibraryStore) and source.work_enabled:
+        ensure_scene_indexes(source, [gid])
+        ensure_bookmark_line_cache(source, [gid])
+        idx_row = source.shared.execute(
+            "SELECT * FROM custom_scene_index WHERE scene_id=?", (d["id"],)
+        ).fetchone()
+        if idx_row is not None:
+            return _cached_custom_scene_public(source, d, dict(idx_row))
     conn = game_conn(source, gid)
     chars = _lookup_chars(conn, [gid])
     scenes = _lookup_scenes(conn, [gid])
@@ -591,20 +704,177 @@ def custom_scene_public(source: Any, row: Any) -> Dict[str, Any]:
     return base
 
 
-def get_custom_scenes(source: Any, game_id: Optional[str] = None) -> List[Dict[str, Any]]:
+def get_custom_scenes(
+    source: Any, game_id: Optional[str] = None, *, _limit: Optional[int] = None, _offset: int = 0
+) -> List[Dict[str, Any]]:
     shared = shared_conn(source)
     if game_id:
-        rows = shared.execute(
-            "SELECT * FROM custom_scenes WHERE game_id=? ORDER BY pinned DESC, updated_at DESC", (game_id,)
-        ).fetchall()
+        sql = "SELECT * FROM custom_scenes WHERE game_id=? ORDER BY pinned DESC, updated_at DESC"
+        params: List[Any] = [game_id]
     else:
-        rows = shared.execute(
-            "SELECT * FROM custom_scenes ORDER BY pinned DESC, updated_at DESC"
-        ).fetchall()
+        sql = "SELECT * FROM custom_scenes ORDER BY pinned DESC, updated_at DESC"
+        params = []
+    if _offset or _limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params.extend([int(_limit) if _limit is not None else -1, max(0, int(_offset or 0))])
+    rows = shared.execute(sql, params).fetchall()
+    if isinstance(source, LibraryStore) and source.work_enabled:
+        gids = sorted({str(r["game_id"]) for r in rows})
+        if gids:
+            ensure_scene_indexes(source, gids)
+            ensure_bookmark_line_cache(source, gids)
+            idx_map: Dict[str, Dict[str, Any]] = {}
+            scene_ids = [str(r["id"]) for r in rows]
+            for pos in range(0, len(scene_ids), 500):
+                chunk = scene_ids[pos:pos + 500]
+                marks = ",".join("?" for _ in chunk)
+                for r in shared.execute(
+                    f"SELECT * FROM custom_scene_index WHERE scene_id IN ({marks})", chunk
+                ).fetchall():
+                    idx_map[str(r["scene_id"])] = dict(r)
+            result: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                idx = idx_map.get(str(d["id"]))
+                if idx is None:
+                    result.append(custom_scene_public(source, r))
+                else:
+                    result.append(_cached_custom_scene_public(source, d, idx))
+            return result
     return [custom_scene_public(source, r) for r in rows]
 
 
-def get_bookmarks(source: Any, folder: Optional[str] = None, tag: Optional[str] = None, q: Optional[str] = None) -> Dict[str, Any]:
+def _get_bookmarks_v2(
+    store: LibraryStore,
+    folder: Optional[str] = None,
+    tag: Optional[str] = None,
+    q: Optional[str] = None,
+    _limit: Optional[int] = None,
+    _facets: bool = True,
+) -> Dict[str, Any]:
+    """v2 收藏列表：全部读取共享库快照；工作库只在缓存失效刷新时批量打开。"""
+    shared = store.shared
+    early_limit = _limit is not None and not folder and not tag and not q
+    folder_counts: Dict[str, int] = {}
+    tag_counts: Dict[str, int] = {}
+    total_override: Optional[int] = None
+    if early_limit and not _facets:
+        # overview 只要 top4 与 total，不构造全量 facets 数组；直接 SQL LIMIT/COUNT。
+        total_override = int(shared.execute("SELECT COUNT(*) FROM bookmarks").fetchone()[0])
+        if total_override == 0:
+            return {"items": [], "total": 0, "folders": [], "tags": []}
+        rows = shared.execute(
+            "SELECT * FROM bookmarks ORDER BY created_at DESC LIMIT ?", (int(_limit),)
+        ).fetchall()
+    else:
+        all_rows = shared.execute("SELECT * FROM bookmarks ORDER BY created_at DESC").fetchall()
+        if not all_rows:
+            return {"items": [], "total": 0, "folders": [], "tags": []}
+        for bm in all_rows:
+            d = dict(bm)
+            tags = jload(d.get("tags"), [])
+            folder_counts[d["folder"]] = folder_counts.get(d["folder"], 0) + 1
+            for t in tags:
+                tag_counts[t] = tag_counts.get(t, 0) + 1
+        # 无筛选且给了 limit 时（overview 只要最近 4 条）先截断再装配，避免为了 4 条构造 10k 个对象。
+        rows = all_rows[:_limit] if early_limit else all_rows
+    gids = sorted({str(r["game_id"]) for r in rows})
+    if gids:
+        ensure_scene_indexes(store, gids)
+        ensure_bookmark_line_cache(store, gids)
+    cache_rows: Dict[str, Dict[str, Any]] = {}
+    uids = [str(r["line_uid"]) for r in rows]
+    for start in range(0, len(uids), 500):
+        chunk = uids[start:start + 500]
+        marks = ",".join("?" for _ in chunk)
+        for r in shared.execute(
+            f"SELECT line_uid, game_id, gidx, line_json FROM bookmark_line_cache WHERE line_uid IN ({marks})", chunk
+        ).fetchall():
+            cache_rows[str(r["line_uid"])] = dict(r)
+    chars = _lookup_chunked(_lookup_chars, shared, gids) if gids else {}
+    scenes = _lookup_chunked(_lookup_scenes, shared, gids) if gids else {}
+    games = _lookup_chunked(_lookup_games, shared, gids) if gids else {}
+    if gids:
+        marks = ",".join("?" for _ in gids)
+        scene_rows = shared.execute(
+            f"""
+            SELECT cs.id, cs.game_id, cs.name, cs.color, si.start_gidx, si.end_gidx, si.valid
+            FROM custom_scenes cs LEFT JOIN custom_scene_index si ON si.scene_id=cs.id
+            WHERE cs.game_id IN ({marks}) ORDER BY cs.rowid
+            """,
+            gids,
+        ).fetchall()
+    else:
+        scene_rows = []
+    scenes_by_game: Dict[str, List[Tuple[str, str, str, int, int]]] = {}
+    for r in scene_rows:
+        if r["valid"] and r["start_gidx"] is not None and r["end_gidx"] is not None:
+            scenes_by_game.setdefault(str(r["game_id"]), []).append(
+                (str(r["id"]), str(r["name"]), r["color"], int(r["start_gidx"]), int(r["end_gidx"]))
+            )
+    items: List[Dict[str, Any]] = []
+    for bm in rows:
+        d = dict(bm)
+        tags = jload(d.get("tags"), [])
+        cache_row = cache_rows.get(str(d["line_uid"]))
+        raw_line = jload(cache_row.get("line_json"), None) if cache_row else None
+        line = line_public(raw_line, chars, scenes, games) if raw_line else None
+        pending = line is None
+        member_scenes: List[Dict[str, Any]] = []
+        if line:
+            gidx = int(line["gidx"])
+            for sid, sname, color, a, b in scenes_by_game.get(str(d["game_id"]), ()):
+                if a <= gidx <= b:
+                    member_scenes.append({"id": sid, "name": sname, "color": color})
+        item = {
+            "id": d["id"],
+            "game_id": d["game_id"],
+            "line_uid": d["line_uid"],
+            "folder": d["folder"],
+            "note": d["note"] or "",
+            "tags": tags,
+            "fallback": jload(d.get("fallback"), None),
+            "anchor_status": "pending" if pending else (d.get("anchor_status") or "ok"),
+            "pinned": bool(d.get("pinned")),
+            "created_at": d["created_at"],
+            "updated_at": d["updated_at"],
+            "line": line,
+            "member_scenes": member_scenes,
+        }
+        if folder and d["folder"] != folder:
+            continue
+        if tag and tag not in tags:
+            continue
+        if q:
+            needle = q.casefold()
+            hay = " ".join(
+                [str(line["text"]) if line else "", d["note"] or "", d["folder"], " ".join(tags)]
+            ).casefold()
+            if needle not in hay:
+                continue
+        items.append(item)
+    if total_override is not None:
+        total = total_override
+    elif early_limit:
+        total = len(all_rows)
+    else:
+        total = len(items)
+    if _limit is not None and not early_limit:
+        items = items[:_limit]
+    return {
+        "items": items,
+        "total": total,
+        "folders": [{"name": k, "count": v} for k, v in sorted(folder_counts.items(), key=lambda x: (-x[1], x[0]))],
+        "tags": [{"name": k, "count": v} for k, v in sorted(tag_counts.items(), key=lambda x: (-x[1], x[0]))],
+    }
+
+
+def get_bookmarks(
+    source: Any, folder: Optional[str] = None, tag: Optional[str] = None, q: Optional[str] = None,
+    *, _limit: Optional[int] = None, _facets: bool = True,
+) -> Dict[str, Any]:
+    if isinstance(source, LibraryStore) and source.work_enabled:
+        return _get_bookmarks_v2(source, folder=folder, tag=tag, q=q, _limit=_limit, _facets=_facets)
     shared = shared_conn(source)
     rows = shared.execute("SELECT * FROM bookmarks ORDER BY created_at DESC").fetchall()
     all_scenes = shared.execute("SELECT * FROM custom_scenes").fetchall()
@@ -663,9 +933,12 @@ def get_bookmarks(source: Any, folder: Optional[str] = None, tag: Optional[str] 
             if needle not in hay:
                 continue
         items.append(item)
+    total = len(items)
+    if _limit is not None:
+        items = items[:_limit]
     return {
         "items": items,
-        "total": len(items),
+        "total": total,
         "folders": [{"name": k, "count": v} for k, v in sorted(folder_counts.items(), key=lambda x: (-x[1], x[0]))],
         "tags": [{"name": k, "count": v} for k, v in sorted(tag_counts.items(), key=lambda x: (-x[1], x[0]))],
     }

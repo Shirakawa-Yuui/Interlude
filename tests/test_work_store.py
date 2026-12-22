@@ -699,6 +699,72 @@ class WorkStoreTests(unittest.TestCase):
         self.assertTrue(waited.wait(2))
         waiter_thread.join(2)
 
+    def test_cached_scene_and_bookmark_reads_do_not_open_work_databases_when_warm(self):
+        activate_work_databases(self.db, self.library)
+        app2 = _make_app(self.base, self.data)
+        client2 = TestClient(app2)
+        # 去掉进度行后，/api/overview 的 get_games 快路径也不需要打开工作库。
+        store = LibraryStore.open(self.db, self.library)
+        try:
+            store.shared.execute("DELETE FROM reading_progress")
+            store.shared.commit()
+        finally:
+            store.close()
+        urls = [
+            "/api/library/rail/scenes?limit=40",
+            "/api/library/rail/bookmarks?limit=40",
+            "/api/custom-scenes",
+            "/api/bookmarks",
+            "/api/overview",
+        ]
+        for url in urls:
+            self.assertEqual(client2.get(url).status_code, 200, url)
+        with patch.object(LibraryStore, "for_game", side_effect=AssertionError("热路径不应打开工作库")):
+            for url in urls + [
+                "/api/library/rail/scenes?q=星光&sort=name-asc",
+                "/api/library/rail/bookmarks?q=书签&sort=name-asc",
+                "/api/custom-scenes?limit=1",
+                "/api/bookmarks?limit=1",
+            ]:
+                res = client2.get(url)
+                self.assertEqual(res.status_code, 200, f"{url}: {res.text[:300]}")
+        limited = client2.get("/api/bookmarks?limit=1").json()
+        self.assertEqual(len(limited["items"]), 1)
+        self.assertEqual(limited["total"], 2)
+        self.assertEqual(len(client2.get("/api/custom-scenes?limit=1").json()["items"]), 1)
+
+    def test_text_edit_invalidates_cached_scene_and_bookmark_views(self):
+        activate_work_databases(self.db, self.library)
+        app2 = _make_app(self.base, self.data)
+        client2 = TestClient(app2)
+        # 预热两层共享索引。
+        for url in ("/api/custom-scenes", "/api/bookmarks", "/api/library/rail/scenes?limit=40", "/api/library/rail/bookmarks?limit=40"):
+            self.assertEqual(client2.get(url).status_code, 200, url)
+        new_text = "缓存刷新后的星光文本"
+        r = client2.patch("/api/lines/L1_aaaaaa/text", json={"text": new_text})
+        self.assertEqual(r.status_code, 200, r.text)
+        scene = next(x for x in client2.get("/api/custom-scenes").json()["items"] if x["id"] == self.scene_id)
+        self.assertEqual(scene["range"]["start_line"]["text"], new_text)
+        self.assertEqual(scene["valid"], True)
+        bm = next(x for x in client2.get("/api/bookmarks").json()["items"] if x["line_uid"] == "L1_aaaaaa")
+        self.assertEqual(bm["line"]["text"], new_text)
+        rail_bm = next(x for x in client2.get("/api/library/rail/bookmarks?limit=40").json()["items"] if x["line_uid"] == "L1_aaaaaa")
+        self.assertEqual(rail_bm["line"]["text"], new_text)
+        # 新增收藏后场景的 bookmark_count 来自共享快照，也应立即反映。
+        r = client2.post("/api/bookmarks", json={"line_uid": "L2_aaaaaa"})
+        self.assertEqual(r.status_code, 200, r.text)
+        scene2 = next(x for x in client2.get("/api/custom-scenes").json()["items"] if x["id"] == self.scene_id)
+        self.assertEqual(scene2["bookmark_count"], 2)
+        # 改场景锚点后下一次缓存读取必须拿到新的范围（不走旧的工作库旧值）。
+        r = client2.patch(f"/api/custom-scenes/{self.scene_id}", json={"end_line_uid": "L2_aaaaaa", "end_scope": "scene"})
+        self.assertEqual(r.status_code, 200, r.text)
+        scene3 = next(x for x in client2.get("/api/custom-scenes").json()["items"] if x["id"] == self.scene_id)
+        self.assertEqual(scene3["line_count"], 1)
+        self.assertEqual(scene3["range"]["end_gidx"], 0)
+        rail_scene = next(x for x in client2.get("/api/library/rail/scenes?limit=40").json()["items"] if x["id"] == self.scene_id)
+        self.assertEqual(rail_scene["end_gidx"], 0)
+        self.assertEqual(rail_scene["line_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

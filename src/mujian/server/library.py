@@ -23,6 +23,7 @@ from .importer import (
 from .containers import ContainerError, extract_zip_safely, write_directory_zip
 from .store import LibraryStore, game_conn, shared_conn
 from .work_database import create_empty_work_database, remove_work_database
+from .read_indexes import bump_game_revision
 
 
 class LibraryError(ValueError):
@@ -255,6 +256,8 @@ def delete_game(
     conn.execute("DELETE FROM games WHERE id=?", (gid,))
     conn.execute("DELETE FROM game_catalog WHERE game_id=?", (gid,))
     conn.execute("DELETE FROM line_directory WHERE game_id=?", (gid,))
+    conn.execute("DELETE FROM custom_scene_index WHERE game_id=?", (gid,))
+    conn.execute("DELETE FROM bookmark_line_cache WHERE game_id=?", (gid,))
     lib = Path(library_dir).resolve()
     copy_dir = lib / gid
     package_deleted = False
@@ -431,4 +434,5 @@ def delete_chapter(source: Any, library_dir: Path | str, config_dir: Path | str,
     except Exception:
         pass
     refresh_game_catalog(conn, gid)
+    bump_game_revision(conn, gid)
     return {"game_id": gid, "chapter_id": chapter_id, "removed_lines": removed, "remaining_lines": len(kept_lines), "remaining_chapters": len(kept_scenes)}

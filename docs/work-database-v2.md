@@ -52,6 +52,28 @@ v2 下 `/api/games` 与 `/api/overview` 直接批量读取 `game_catalog` 和共
 收藏/场景计数，不再逐部打开工作库。旧数据库升级时，`init_db` 补列并把目录行
 标为 `exact=0`，由启动维护在后台重算；尚未精确的行仍安全回退到慢路径。
 
+## 跨作品场景 / 收藏读模型
+
+场景栏和收藏栏是跨作品查询：若为每条记录打开一次工作库，N 条记录就是 N 次
+open + validate + ATTACH。v2.1 起在共享库维护两类派生索引（工作库 `lines` 仍是
+唯一事实来源）：
+
+- `games.content_revision`：作品内容版本。改正文、审核、重导、章节删除、
+  场景锚点变化会递增版本。
+- `custom_scene_index`：每个自定义场景的 `start_gidx/end_gidx`、场景边界、
+  行/字数、top speakers 统计以及起始/结束台词快照；`rail_scenes`、场景公开
+  模型、`cleanup_overlapping_scenes` 都从共享库读取。
+- `bookmark_line_cache`：被收藏台词的共享快照（含 `line_json` 便于完整
+  `line_public` 装配）；场景的 `bookmark_count` 也由它在共享库计算。
+
+缓存按 `content_revision` 懒刷新：只有缺失/过期的作品才会打开一次工作库，
+并且一次操作批量刷新该作品的所有场景或收藏。首次升级/首次读取会做一次性
+回填（10,000 规模实测约 102 秒，发生在后台，不应计入热路径延迟）。
+`rail_scenes` / `rail_bookmarks` 在缓存就绪后不再打开工作库；场景/收藏全量
+接口增加 `limit`/`offset` 参数用于分页（收藏响应仍返回未分页的 `total`）。
+`/api/overview` 只取最近 4 条收藏/场景的摘要与共享库计数，不再调用两个全量
+详情函数。
+
 ## 切换与回退
 
 实现在 `mujian/server/work_database.py`：
@@ -150,3 +172,27 @@ python -X utf8 scripts/benchmark_work_database.py
 create_app 约 181 ms；`/api/health` 约 17 ms；`/api/library/tree` 约 471 ms；
 `/api/library/rail/scenes` 约 57 ms；补齐轻量目录后 `/api/games` 约 1,105 ms、
 `/api/overview` 约 1,086 ms（此前逐部开工作库约 202 秒）。
+
+### 等量场景 / 收藏规模基准
+
+```powershell
+python -X utf8 scripts/benchmark_work_scale.py --works 10000 --points 10000 --repeats 3
+```
+
+固定两档：1,000 部和 10,000 部作品，每部 3 句台词、每部一个自定义场景和一个
+收藏；索引回填完成后取 3 次中位数。同一 Windows/Python 3.10.6/SQLite 3.37.2
+环境实测（ms）：
+
+| 接口 | 1,000 档 | 10,000 档 | 优化前 1,000 档 | 优化前 10,000 档 |
+|---|---:|---:|---:|---:|
+| `/api/library/rail/scenes?limit=40` | 76.3 | 428.4 | 10,271 | 176,822 |
+| `/api/library/rail/bookmarks?limit=40` | 166.4 | 241.7 | 9,876 | 184,709 |
+| `/api/overview` | 270.4 | 1,435.9 | 57,886 | 683,522 |
+| `/api/custom-scenes`（无 limit） | 555.1 | 9,821.4 | 33,091 | 未完成 |
+| `/api/custom-scenes?limit=100` | 177.6 | 198.0 | — | — |
+| `/api/bookmarks`（无 limit） | 415.3 | 3,058.1 | 13,939 | 未完成 |
+| `/api/bookmarks?limit=100` | 146.0 | 173.6 | — | — |
+
+索引首次回填耗时：1,000 档 4.9 秒、10,000 档 102.5 秒（一次性、后台）。
+不带 `limit` 的全量详情接口仍然受 17 MB / 12.8 MB 响应装配与序列化限制；
+UI 热路径（场景栏/书签栏/overview）已不再逐作品开库。

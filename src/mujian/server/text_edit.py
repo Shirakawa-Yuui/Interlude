@@ -12,6 +12,7 @@ from ..reports import write_report
 from .db import utcnow
 from .game_catalog import refresh_game_catalog
 from .importer import mark_package_imported
+from .read_indexes import bump_game_revision
 
 MAX_TEXT_LENGTH = 20000
 
@@ -169,6 +170,7 @@ def save_line_text(conn: sqlite3.Connection, library_root: Path | str, line_uid:
     _recalc_stats(conn, gid)
     mark_package_imported(conn, _package_dir(library_root, gid), gid)
     refresh_game_catalog(conn, gid)
+    bump_game_revision(conn, gid)
     return {"changed": True, "line_uid": line_uid, "text": new_text, "standard_text": base, "has_text_override": True, "can_restore": True}
 
 
@@ -191,4 +193,5 @@ def restore_line_text(conn: sqlite3.Connection, library_root: Path | str, line_u
     _recalc_stats(conn, gid)
     mark_package_imported(conn, _package_dir(library_root, gid), gid)
     refresh_game_catalog(conn, gid)
+    bump_game_revision(conn, gid)
     return {"changed": True, "line_uid": line_uid, "text": base, "standard_text": base, "has_text_override": False, "can_restore": False}

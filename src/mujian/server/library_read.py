@@ -10,6 +10,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from .store import LibraryStore, WorkDatabaseUnavailable, game_conn, shared_conn
+from .read_indexes import cached_rail_lines, cached_scene_bounds, ensure_bookmark_line_cache
 
 
 def _chunks(values: Sequence[str], size: int = 500) -> Iterable[Sequence[str]]:
@@ -215,7 +216,10 @@ def cleanup_overlapping_scenes(source: Any) -> int:
     games = [str(r["id"]) for r in shared.execute("SELECT id FROM games").fetchall()]
     if not games:
         return 0
-    bounds = _scene_bounds_bulk(source, games)
+    if isinstance(source, LibraryStore) and source.work_enabled:
+        bounds = cached_scene_bounds(source, games)
+    else:
+        bounds = _scene_bounds_bulk(source, games)
     by_game: Dict[str, List[Dict[str, Any]]] = {}
     for sc in bounds.values():
         by_game.setdefault(str(sc["game_id"]), []).append(sc)
@@ -229,6 +233,7 @@ def cleanup_overlapping_scenes(source: Any) -> int:
             a, b = int(sc["start_gidx"]), int(sc["end_gidx"])
             if any(a <= kb and b >= ka for ka, kb in kept):
                 shared.execute("DELETE FROM custom_scenes WHERE id=?", (sc["id"],))
+                shared.execute("DELETE FROM custom_scene_index WHERE scene_id=?", (sc["id"],))
                 removed += 1
             else:
                 kept.append((a, b))
@@ -256,7 +261,10 @@ def rail_scenes(
 ) -> Dict[str, Any]:
     shared = shared_conn(source)
     games = {r["id"]: r["display_name"] for r in shared.execute("SELECT id, display_name FROM games").fetchall()}
-    rows = list(_scene_bounds_bulk(source, list(games)).values())
+    if isinstance(source, LibraryStore) and source.work_enabled:
+        rows = list(cached_scene_bounds(source, list(games)).values())
+    else:
+        rows = list(_scene_bounds_bulk(source, list(games)).values())
     needle = (q or "").strip().casefold()
     if needle:
         rows = [
@@ -383,45 +391,22 @@ def _rail_bookmarks_v2(
     limit: int = 40,
     offset: int = 0,
 ) -> Dict[str, Any]:
-    """v2 收藏栏：书签在共享库，正文按 game_id 分组回各作品工作库读取。"""
+    """v2 收藏栏：收藏、排序字段与台词快照都在共享库，工作库只在缓存刷新时打开。"""
     shared = store.shared
+    ensure_bookmark_line_cache(store)
     game_names = {str(r["id"]): str(r["display_name"] or "") for r in shared.execute("SELECT id, display_name FROM games").fetchall()}
-    rows = [dict(r) for r in shared.execute("SELECT * FROM bookmarks").fetchall()]
-    by_game: Dict[str, List[Dict[str, Any]]] = {}
-    for b in rows:
-        by_game.setdefault(str(b["game_id"]), []).append(b)
-    line_map: Dict[str, Dict[str, Any]] = {}
-    for gid, items in by_game.items():
-        try:
-            conn = store.for_game(gid)
-        except WorkDatabaseUnavailable:
-            continue
-        uids = list({b["line_uid"] for b in items})
-        for chunk in _chunks(uids):
-            marks = ",".join("?" for _ in chunk)
-            for r in conn.execute(
-                f"""SELECT l.line_uid, l.game_id, l.scene_id, l.gidx, l.text, l.kind, l.raw_speaker,
-                           l.speaker_id, c.canonical_name, c.custom_name, c.color, s.name AS scene_name, g.display_name AS game_name
-                    FROM lines l
-                    LEFT JOIN characters c ON c.game_id=l.game_id AND c.id=l.speaker_id
-                    LEFT JOIN scenes s ON s.id=l.scene_id
-                    LEFT JOIN games g ON g.id=l.game_id
-                    WHERE l.line_uid IN ({marks})""",
-                list(chunk),
-            ).fetchall():
-                label = r["custom_name"] or r["canonical_name"] or r["raw_speaker"] or ""
-                line_map[r["line_uid"]] = {
-                    "line_uid": r["line_uid"], "game_id": r["game_id"], "scene_id": r["scene_id"], "gidx": r["gidx"],
-                    "text": r["text"], "kind": r["kind"], "speaker_label": label, "scene_name": r["scene_name"],
-                    "game_name": r["game_name"], "speaker": {"id": r["speaker_id"], "name": label, "color": r["color"] or "#7c8b82"},
-                }
+    rows = [dict(r) for r in shared.execute(
+        """
+        SELECT b.*, c.text AS cached_line_text, (c.line_json IS NOT NULL) AS line_present
+        FROM bookmarks b LEFT JOIN bookmark_line_cache c ON c.line_uid=b.line_uid
+        """
+    ).fetchall()]
 
     def line_text(b: Dict[str, Any]) -> str:
-        ln = line_map.get(b["line_uid"])
-        return str(ln["text"]) if ln else ""
+        return str(b.get("cached_line_text") or "") if b.get("line_present") else ""
 
     def name_text(b: Dict[str, Any]) -> str:
-        return line_text(b) if b["line_uid"] in line_map else str(b.get("fallback") or "")
+        return line_text(b) if b.get("line_present") else str(b.get("fallback") or "")
 
     needle = (q or "").strip().casefold()
     if needle:
@@ -450,8 +435,10 @@ def _rail_bookmarks_v2(
     total = len(rows)
     start = max(0, offset)
     lim = max(1, min(100, limit))
+    page = rows[start:start + lim]
+    line_map = cached_rail_lines(store, [b["line_uid"] for b in page])
     items = []
-    for b in rows[start:start + lim]:
+    for b in page:
         d = dict(b)
         line = line_map.get(d["line_uid"])
         items.append({

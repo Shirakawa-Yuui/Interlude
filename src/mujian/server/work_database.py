@@ -179,17 +179,37 @@ def open_work_database(
     自动去附加库解析；跨库 JOIN 也可以正常工作。
     """
     target = work_database_path(library_root, game_id)
-    if not is_work_database(target):
-        raise FileNotFoundError(f"作品工作库不存在或未完成迁移：{game_id}")
-    conn = sqlite3.connect(target, timeout=30.0, check_same_thread=False)
+    try:
+        return open_work_database_at(target, shared_db=shared_db)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"作品工作库不存在或未完成迁移：{game_id}") from None
+
+
+def open_work_database_at(target: Path | str, shared_db: Optional[Path | str] = None) -> sqlite3.Connection:
+    """一次打开+校验工作库；路由层高频调用时不再做第二遍 open/validate。"""
+    target = Path(target)
+    if not target.is_file():
+        raise FileNotFoundError(f"作品工作库不存在：{target}")
+    conn = sqlite3.connect(str(target), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = NORMAL")
-    if shared_db is not None:
-        shared_path = str(Path(shared_db).expanduser().resolve())
-        conn.execute("ATTACH DATABASE ? AS shared", (shared_path,))
-    return conn
+    try:
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version != WORK_DB_SCHEMA_VERSION or not _work_tables_present(conn):
+            raise FileNotFoundError(f"作品工作库未完成迁移或版本过旧：{target}")
+        conn.execute("PRAGMA foreign_keys = ON")
+        # 新迁移/新建的工作库已是 WAL；旧工作库只在首次需要时切一次，避免每次 open
+        # 都执行写 journal_mode 的开销。
+        mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+        if not mode_row or str(mode_row[0]).lower() != "wal":
+            conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        if shared_db is not None:
+            shared_path = str(Path(shared_db).expanduser().resolve())
+            conn.execute("ATTACH DATABASE ? AS shared", (shared_path,))
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 def _columns(conn: sqlite3.Connection, schema: str, table: str) -> List[str]:
@@ -255,6 +275,7 @@ def _copy_game(global_db: Path, game_id: str, target: Path) -> Dict[str, Any]:
     conn = sqlite3.connect(tmp)
     try:
         conn.executescript(WORK_SCHEMA)
+        conn.execute("PRAGMA journal_mode=WAL")
         # 迁移期间按 FTS 原 rowid 复制，保证全文搜索与 line id 的关联不变。
         conn.execute("ATTACH DATABASE ? AS legacy", (global_db.as_posix(),))
         for table in ("lines", "speaker_stats", "timeline_buckets"):
@@ -317,6 +338,7 @@ def create_empty_work_database(library_root: Path | str, game_id: str) -> Path:
     conn = sqlite3.connect(tmp)
     try:
         conn.executescript(WORK_SCHEMA)
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute(f"PRAGMA user_version={int(WORK_DB_SCHEMA_VERSION)}")
         conn.commit()
     except Exception:

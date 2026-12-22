@@ -16,6 +16,7 @@ from .game_catalog import refresh_game_catalog
 from ..normalization import count_chars, count_sentences
 from .store import LibraryStore, shared_conn
 from .work_database import create_empty_work_database, is_work_database, work_database_path
+from .read_indexes import bump_game_revision
 
 IMPORT_CACHE_VERSION = "interlude-import-stat-v1"
 
@@ -188,6 +189,7 @@ def _check_line(conn: sqlite3.Connection, game_id: str, uid: Optional[str]) -> O
 
 def _rebind_user_anchors_conn(conn: sqlite3.Connection, game_id: Optional[str] = None) -> Dict[str, Any]:
     """Try to restore bookmark and custom scene anchors; never delete the definition."""
+    changed_gids: set[str] = set()
     report: Dict[str, Any] = {
         "bookmarks_ok": 0, "bookmarks_rebound": 0, "bookmarks_pending": 0,
         "scenes_ok": 0, "scenes_rebound": 0, "scenes_pending": 0, "scenes_invalid": 0,
@@ -234,6 +236,7 @@ def _rebind_user_anchors_conn(conn: sqlite3.Connection, game_id: Optional[str] =
                     (new_start, utcnow(), sid),
                 )
                 changed = True
+                changed_gids.add(gid)
                 start_line = _check_line(conn, gid, new_start)
                 report["details"].append({"type": "custom_scene_start", "id": sid, "new": new_start})
             else:
@@ -247,6 +250,7 @@ def _rebind_user_anchors_conn(conn: sqlite3.Connection, game_id: Optional[str] =
                     (new_end, utcnow(), sid),
                 )
                 changed = True
+                changed_gids.add(gid)
                 end_line = _check_line(conn, gid, new_end)
                 report["details"].append({"type": "custom_scene_end", "id": sid, "new": new_end})
             else:
@@ -255,6 +259,8 @@ def _rebind_user_anchors_conn(conn: sqlite3.Connection, game_id: Optional[str] =
         if start_line and end_line and int(end_line["gidx"]) <= int(start_line["gidx"]):
             invalid = True
         status = "invalid" if invalid else ("pending" if missing else ("rebound" if changed else "ok"))
+        if str(scene["anchor_status"] or "") != status:
+            changed_gids.add(gid)
         conn.execute("UPDATE custom_scenes SET anchor_status=? WHERE id=?", (status, sid))
         if invalid:
             report["scenes_invalid"] += 1
@@ -264,6 +270,8 @@ def _rebind_user_anchors_conn(conn: sqlite3.Connection, game_id: Optional[str] =
             report["scenes_rebound"] += 1
         else:
             report["scenes_ok"] += 1
+    for gid in changed_gids:
+        bump_game_revision(conn, gid)
     return report
 
 
@@ -515,6 +523,7 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
     rebind = rebind_user_anchors(conn, game_id)
     mark_package_imported(conn, p, game_id)
     refresh_game_catalog(conn, game_id)
+    bump_game_revision(conn, game_id)
     conn.execute(
         "INSERT OR IGNORE INTO line_directory(line_uid,game_id) SELECT line_uid,game_id FROM lines WHERE game_id=?",
         (game_id,),

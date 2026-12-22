@@ -94,6 +94,7 @@ from .service import (
 )
 from .store import LibraryStore, SwitchGate
 from .text_edit import TextEditError, line_text_meta, restore_line_text, save_line_text
+from .read_indexes import bump_game_revision
 from .work_database import (
     WORK_LAYOUT,
     activate_work_databases,
@@ -523,8 +524,11 @@ def create_app(
     @app.get("/api/overview")
     def overview(store=Depends(get_store)):
         games = get_games(store)
-        bm = get_bookmarks(store)
-        scenes = get_custom_scenes(store)
+        # 只取最近 4 条/4 个的轻量装配；计数直接走共享库，不调用两个全量详情函数。
+        bm = get_bookmarks(store, _limit=4, _facets=False)
+        scenes = get_custom_scenes(store, _limit=4)
+        shared = store.shared
+        scene_total = int(shared.execute("SELECT COUNT(*) FROM custom_scenes").fetchone()[0])
         chars = int(store.shared.execute("SELECT COUNT(*) FROM characters WHERE is_builtin=0 AND line_count>0").fetchone()[0])
         return {
             "stats": {
@@ -532,7 +536,7 @@ def create_app(
                 "lines": sum(g["line_count"] for g in games),
                 "characters": chars,
                 "bookmarks": bm["total"],
-                "custom_scenes": len(scenes),
+                "custom_scenes": scene_total,
                 "review_lines": sum(g["review_lines"] for g in games),
             },
             "games": games,
@@ -1026,6 +1030,7 @@ def create_app(
         rebuild_preaggregates(conn, game_id)
         _update_character_counts(conn, game_id)
         refresh_game_catalog(conn, game_id)
+        bump_game_revision(conn, game_id)
 
     @app.patch("/api/lines/{line_uid}/review")
     def review_patch(line_uid: str, payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
@@ -1260,9 +1265,10 @@ def create_app(
 
     @app.get("/api/bookmarks")
     def bookmarks(
-        folder: Optional[str] = None, tag: Optional[str] = None, q: Optional[str] = None, store=Depends(get_store)
+        folder: Optional[str] = None, tag: Optional[str] = None, q: Optional[str] = None,
+        limit: Optional[int] = Query(None, ge=1, le=500), store=Depends(get_store)
     ):
-        return get_bookmarks(store, folder=folder, tag=tag, q=q)
+        return get_bookmarks(store, folder=folder, tag=tag, q=q, _limit=limit)
 
     @app.get("/api/bookmarks/export")
     def bookmark_export(
@@ -1328,9 +1334,11 @@ def create_app(
 
     @app.delete("/api/bookmarks/{bookmark_id}")
     def bookmark_delete(bookmark_id: str, conn=Depends(get_conn)):
-        cur = conn.execute("DELETE FROM bookmarks WHERE id=?", (bookmark_id,))
-        if cur.rowcount == 0:
+        row = conn.execute("SELECT line_uid FROM bookmarks WHERE id=?", (bookmark_id,)).fetchone()
+        if not row:
             raise HTTPException(status_code=404, detail="收藏不存在")
+        conn.execute("DELETE FROM bookmarks WHERE id=?", (bookmark_id,))
+        conn.execute("DELETE FROM bookmark_line_cache WHERE line_uid=?", (row["line_uid"],))
         conn.commit()
         return {"deleted": bookmark_id}
 
@@ -1340,8 +1348,12 @@ def create_app(
         q: Optional[str] = None,
         tag: Optional[str] = None,
         pinned: Optional[bool] = None,
+        limit: Optional[int] = Query(None, ge=1, le=500),
+        offset: int = Query(0, ge=0),
         store=Depends(get_store),
     ):
+        if (limit is not None or offset) and not q and tag is None and pinned is None:
+            return {"items": get_custom_scenes(store, game_id, _limit=limit, _offset=offset)}
         items = get_custom_scenes(store, game_id)
         if q:
             n = q.casefold()
@@ -1350,6 +1362,9 @@ def create_app(
             items = [x for x in items if tag in x["tags"]]
         if pinned is not None:
             items = [x for x in items if x["pinned"] is pinned]
+        if offset or limit is not None:
+            start = max(0, offset)
+            items = items[start:start + limit] if limit is not None else items[start:]
         return {"items": items}
 
     @app.get("/api/custom-scenes/{scene_id}")
@@ -1451,6 +1466,8 @@ def create_app(
             fields.append("updated_at=?")
             params.extend([utcnow(), scene_id])
             conn.execute(f"UPDATE custom_scenes SET {', '.join(fields)} WHERE id=?", params)
+            if ("start_line_uid" in payload or "end_line_uid" in payload or scope != existing["end_scope"]):
+                conn.execute("DELETE FROM custom_scene_index WHERE scene_id=?", (scene_id,))
         store.commit()
         return custom_scene_public(conn, conn.execute("SELECT * FROM custom_scenes WHERE id=?", (scene_id,)).fetchone())
 
@@ -1459,6 +1476,7 @@ def create_app(
         cur = conn.execute("DELETE FROM custom_scenes WHERE id=?", (scene_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="自定义场景不存在")
+        conn.execute("DELETE FROM custom_scene_index WHERE scene_id=?", (scene_id,))
         conn.commit()
         return {"deleted": scene_id, "lines_deleted": 0, "bookmarks_deleted": 0}
 

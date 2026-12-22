@@ -32,6 +32,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from mujian.server.app import create_app  # noqa: E402
 from mujian.server.db import connect, init_db, utcnow  # noqa: E402
+from mujian.server.store import LibraryStore  # noqa: E402
+from mujian.server.read_indexes import ensure_bookmark_line_cache, ensure_scene_indexes  # noqa: E402
 from mujian.server.work_database import (  # noqa: E402
     STORAGE_LAYOUT_KEY,
     WORK_DB_SCHEMA_VERSION,
@@ -48,7 +50,9 @@ ENDPOINTS = [
     "/api/library/rail/scenes?limit=40",
     "/api/library/rail/bookmarks?limit=40",
     "/api/custom-scenes",
+    "/api/custom-scenes?limit=100",
     "/api/bookmarks",
+    "/api/bookmarks?limit=100",
 ]
 
 
@@ -65,6 +69,7 @@ def build_template(base: Path, lines_per_work: int) -> Path:
     conn = sqlite3.connect(target)
     try:
         conn.executescript(WORK_SCHEMA)
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute(f"PRAGMA user_version={WORK_DB_SCHEMA_VERSION}")
         now = utcnow()
         for j in range(lines_per_work):
@@ -260,7 +265,8 @@ def main() -> int:
         payload = {
             "works": args.works, "points": points, "repeats": args.repeats,
             "lines_per_work": args.lines_per_work, "extras": not args.no_extras,
-            "empty_create_app_ms": create_ms, "results": results, "complete": False,
+            "empty_create_app_ms": create_ms, "warm_backfill_seconds": 0.0,
+            "results": results, "complete": False,
         }
 
         def save_results() -> None:
@@ -269,13 +275,26 @@ def main() -> int:
 
         current = 0
         build_seconds = 0.0
+        warm_seconds = 0.0
         for point in points:
             step_start = time.perf_counter()
             add_batch(db, template, library, current, point, args.lines_per_work, extras=not args.no_extras)
             build_seconds += time.perf_counter() - step_start
             current = point
+            if not args.no_extras:
+                # 共享读模型的首次构建属于一次性回填，单独计时；接口延迟测的是缓存就绪后的热路径。
+                warm_start = time.perf_counter()
+                ws = LibraryStore.open(db, library)
+                try:
+                    ensure_scene_indexes(ws)
+                    ensure_bookmark_line_cache(ws)
+                    ws.commit()
+                finally:
+                    ws.close()
+                warm_seconds += time.perf_counter() - warm_start
             scene_n = 0 if args.no_extras else point
-            print(f"\n=== {point} 部作品 / {scene_n} 个自定义场景 / {scene_n} 个收藏（已构建 {build_seconds:.1f}s） ===", flush=True)
+            payload["warm_backfill_seconds"] = round(warm_seconds, 3)
+            print(f"\n=== {point} 部作品 / {scene_n} 个自定义场景 / {scene_n} 个收藏（已构建 {build_seconds:.1f}s，索引回填 {warm_seconds:.1f}s） ===", flush=True)
             for path in ENDPOINTS:
                 if args.max_seconds_per_request > 0:
                     # 只能在得到结果后判断，提示慢接口。这里不做中断，保证测试完整。

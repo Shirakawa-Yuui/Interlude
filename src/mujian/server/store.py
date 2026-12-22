@@ -19,9 +19,10 @@ from typing import Dict, Iterator, List, Optional, Union
 
 from .db import connect
 from .work_database import (
+    WORK_DB_NAME,
     WORK_LAYOUT,
     is_work_database,
-    open_work_database,
+    open_work_database_at,
     storage_layout,
     work_database_path,
 )
@@ -113,10 +114,13 @@ class LibraryStore:
             return cached
         if self.library_root is None or self.db_file is None:
             raise WorkDatabaseUnavailable("当前连接没有可用的工作库根目录")
-        target = work_database_path(self.library_root, gid)
-        if not is_work_database(target):
-            raise WorkDatabaseUnavailable(f"作品工作库不存在或未完成迁移：{gid}")
-        conn = open_work_database(self.library_root, gid, shared_db=self.db_file)
+        if not gid or gid in (".", "..") or any(ch in gid for ch in "/\\\x00:"):
+            raise WorkDatabaseUnavailable(f"不安全的作品 ID：{gid!r}")
+        target = self.library_root / gid / WORK_DB_NAME
+        try:
+            conn = open_work_database_at(target, shared_db=self.db_file)
+        except (FileNotFoundError, sqlite3.Error) as exc:
+            raise WorkDatabaseUnavailable(f"作品工作库不存在或未完成迁移：{gid}") from exc
         self._work_conns[gid] = conn
         return conn
 
