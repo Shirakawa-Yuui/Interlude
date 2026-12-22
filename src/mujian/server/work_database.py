@@ -46,6 +46,19 @@ def is_work_database(path: Path | str) -> bool:
         return False
 
 
+def open_work_database(library_root: Path | str, game_id: str) -> sqlite3.Connection:
+    """打开一部作品自己的 SQLite；只有校验通过的 work.sqlite3 才可被路由层使用。"""
+    target = work_database_path(library_root, game_id)
+    if not is_work_database(target):
+        raise FileNotFoundError(f"作品工作库不存在或未完成迁移：{game_id}")
+    conn = sqlite3.connect(target, timeout=10.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    return conn
+
+
 def _copy_game(global_db: Path, game_id: str, target: Path) -> Dict[str, Any]:
     tmp = target.with_name(target.name + f".migrating-{__import__('os').getpid()}")
     tmp.unlink(missing_ok=True)
