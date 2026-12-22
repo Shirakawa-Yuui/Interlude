@@ -21,6 +21,7 @@ WORK_DB_NAME = "work.sqlite3"
 WORK_DB_SCHEMA_VERSION = 2
 
 STORAGE_LAYOUT_KEY = "storage_layout"
+AUTO_DISABLED_KEY = "work_db_auto_disabled"
 LEGACY_LAYOUT = "shared-v1"
 WORK_LAYOUT = "work-v2"
 
@@ -134,6 +135,15 @@ def storage_layout(conn: sqlite3.Connection) -> str:
     except sqlite3.Error:
         return LEGACY_LAYOUT
     return WORK_LAYOUT if row and str(row[0]) == WORK_LAYOUT else LEGACY_LAYOUT
+
+
+def work_database_auto_disabled(conn: sqlite3.Connection) -> bool:
+    """回退过的数据库默认不再自动激活，需显式 MUJIAN_WORK_DB=1 再次启用。"""
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key=?", (AUTO_DISABLED_KEY,)).fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(row and str(row[0]) == "1")
 
 
 def _work_tables_present(conn: sqlite3.Connection) -> bool:
@@ -415,6 +425,7 @@ def activate_work_databases(global_db: Path | str, library_root: Path | str) -> 
             "INSERT INTO meta(key,value) VALUES('work_db_schema_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (str(WORK_DB_SCHEMA_VERSION),),
         )
+        conn.execute("DELETE FROM meta WHERE key=?", (AUTO_DISABLED_KEY,))
         conn.commit()
         return {
             "activated": True, "layout": WORK_LAYOUT, "games": len(ids), "migrated": migrated,
@@ -504,6 +515,10 @@ def rollback_work_databases(global_db: Path | str, library_root: Path | str) -> 
         conn.execute(
             "INSERT INTO meta(key,value) VALUES('work_db_rolled_back_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (utcnow(),),
+        )
+        conn.execute(
+            "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (AUTO_DISABLED_KEY, "1"),
         )
         conn.commit()
         return {"rolled_back": True, "layout": LEGACY_LAYOUT, "games": len(ids), "restored": restored}

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import threading
 import time
 from typing import Any, Dict, Iterator, List, Optional
@@ -17,6 +18,7 @@ import webbrowser
 from fastapi import Body, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
+import anyio
 import uvicorn
 
 from .. import __version__
@@ -90,9 +92,15 @@ from .service import (
     single_character,
     _scene_export_rows,
 )
-from .store import LibraryStore
+from .store import LibraryStore, SwitchGate
 from .text_edit import TextEditError, line_text_meta, restore_line_text, save_line_text
-from .work_database import activate_work_databases, rollback_work_databases
+from .work_database import (
+    WORK_LAYOUT,
+    activate_work_databases,
+    rollback_work_databases,
+    storage_layout,
+    work_database_auto_disabled,
+)
 
 
 _KINDS = {"dialogue", "narration", "choice", "system"}
@@ -244,6 +252,7 @@ def create_app(
         catalog_seed_error = str(exc)
 
     startup_info: Dict[str, Any] = {"import": None, "errors": [], "phase": "pending", "deferred": False, "started_at": None, "finished_at": None}
+    switch_gate = SwitchGate()
     if catalog_seed_error:
         startup_info["errors"].append("catalog seed: " + catalog_seed_error)
 
@@ -277,20 +286,30 @@ def create_app(
                     startup_info["errors"].append(str(exc))
                 finally:
                     store.close()
-            # 数据库 v2 的切换由显式开关控制；未启用时保持 v1.0.7 的共享库布局。
             switch = os.environ.get("MUJIAN_WORK_DB", "").strip().lower()
-            if switch in ("1", "activate", "v2"):
+            # 自动迁移/回退独占数据库布局：等待已进入的请求结束，阻止新请求在
+            # 复制期间写入旧共享库，避免“迁移后这些修改消失”。
+            with switch_gate.exclusive():
                 try:
-                    startup_info["work_db"] = activate_work_databases(db_file, library_root)
+                    if switch in ("rollback", "legacy"):
+                        startup_info["work_db"] = rollback_work_databases(db_file, library_root)
+                    elif switch in ("0", "off", "shared", "disable", "disabled"):
+                        pass  # 本次启动跳过自动切换（也不主动回退已有 v2）。
+                    else:
+                        force = switch in ("1", "activate", "v2", "on", "force")
+                        aconn = sqlite3.connect(db_file)
+                        try:
+                            active = storage_layout(aconn) == WORK_LAYOUT
+                            opted_out = work_database_auto_disabled(aconn)
+                        finally:
+                            aconn.close()
+                        # 默认开启 v2；回退过的库保持旧布局，除非显式强制启用。
+                        if not active and (force or not opted_out):
+                            startup_info["work_db"] = activate_work_databases(db_file, library_root)
                 except Exception as exc:
-                    startup_info["errors"].append(f"work-db activate: {exc}")
-            elif switch in ("rollback", "legacy"):
-                try:
-                    startup_info["work_db"] = rollback_work_databases(db_file, library_root)
-                except Exception as exc:
-                    startup_info["errors"].append(f"work-db rollback: {exc}")
-            # 启动维护：清理旧的重叠场景；给非自定义角色分配不重复默认色（系统桶统一灰）。
-            # 自定义颜色 color_custom=1 永不被覆盖。
+                    startup_info["errors"].append(f"work-db switch: {exc}")
+            # 启动维护（与 v1.0.7 一样不阻塞窗口）：清理旧的重叠场景；给非自定义角色
+            # 分配不重复默认色（系统桶统一灰）。自定义颜色 color_custom=1 永不被覆盖。
             try:
                 mstore = LibraryStore.open(db_file, library_root)
                 try:
@@ -337,12 +356,30 @@ def create_app(
     app.state.config_root = config_root
     app.state.web_root = web_root
     app.state.startup_info = startup_info
+    app.state.work_switch_gate = switch_gate
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def work_layout_gate(request, call_next):
+        """自动迁移期间让数据请求等待；health / startup-status 始终可响应。"""
+        path = request.url.path
+        guarded = (
+            request.method != "OPTIONS"
+            and path.startswith("/api/")
+            and path not in ("/api/health", "/api/startup-status")
+        )
+        if guarded:
+            await anyio.to_thread.run_sync(switch_gate.enter)
+        try:
+            return await call_next(request)
+        finally:
+            if guarded:
+                switch_gate.leave()
 
     def get_conn() -> Iterator[Any]:
         conn = connect(app.state.db_file)
@@ -373,21 +410,29 @@ def create_app(
         return conn
 
     @app.get("/api/health")
-    def health(conn=Depends(get_conn)):
-        games = int(conn.execute("SELECT COUNT(*) FROM games").fetchone()[0])
-        lines = int(conn.execute("SELECT COALESCE(SUM(line_count),0) FROM game_catalog").fetchone()[0])
-        meta = conn.execute("SELECT value FROM meta WHERE key='last_rebind_report'").fetchone()
-        return {
-            "status": "ok",
-            "version": __version__,
-            "games": games,
-            "lines": lines,
-            "db": str(app.state.db_file),
-            "dist_root": str(app.state.dist_root),
-            "last_rebind": jload(meta["value"], {}) if meta else None,
-            "startup_errors": startup_info["errors"],
-            "startup_phase": startup_info.get("phase", "done"),
-        }
+    def health():
+        # 健康检查不经过迁移闸门：自动迁移时它仍需即时响应，桌面端才能先显示窗口。
+        # 只做只读 SELECT；WAL 下写事务进行中仍可读取旧快照，不会损坏数据。
+        conn = sqlite3.connect(str(app.state.db_file), timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 2000")
+        try:
+            games = int(conn.execute("SELECT COUNT(*) FROM games").fetchone()[0])
+            lines = int(conn.execute("SELECT COALESCE(SUM(line_count),0) FROM game_catalog").fetchone()[0])
+            meta = conn.execute("SELECT value FROM meta WHERE key='last_rebind_report'").fetchone()
+            return {
+                "status": "ok",
+                "version": __version__,
+                "games": games,
+                "lines": lines,
+                "db": str(app.state.db_file),
+                "dist_root": str(app.state.dist_root),
+                "last_rebind": jload(meta["value"], {}) if meta else None,
+                "startup_errors": startup_info["errors"],
+                "startup_phase": startup_info.get("phase", "done"),
+            }
+        finally:
+            conn.close()
 
     @app.get("/api/startup-status")
     def startup_status():

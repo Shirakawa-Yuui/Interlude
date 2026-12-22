@@ -1,7 +1,7 @@
 """数据库 v2 运维脚本：查看状态、预迁移、启用、回退。
 
-必须在应用停止时执行 activate / rollback（启动时设置 MUJIAN_WORK_DB=1 或
-rollback 也是一种方式，应用启动流程会在导入维护阶段前后执行切换）。
+默认启动会自动迁移并启用 v2；本脚本用于查看状态、提前预迁移，或在应用
+停止时手工 activate / rollback（启动时设置 MUJIAN_WORK_DB=rollback 也可回退）。
 
 用法：
     python -X utf8 scripts/work_database_admin.py status   --data-dir <reader-data>

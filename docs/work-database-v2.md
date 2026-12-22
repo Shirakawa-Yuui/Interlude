@@ -1,7 +1,7 @@
 # 数据库 v2：按作品拆分的重数据
 
 > 状态：`feature/db-v2` 本地开发分支，未推送、未发版；应用版本仍为 v1.0.7。
-> v2 默认不启用，需通过启动开关或运维脚本显式激活。
+> v2 默认启用：启动维护发现仍是旧共享布局且没有回退标记时，会自动迁移并切换。
 
 ## 布局
 
@@ -72,17 +72,31 @@ v2 下 `/api/games` 与 `/api/overview` 直接批量读取 `game_catalog` 和共
 
 ### 启停方式
 
-1. 启动时显式开关（`create_app` 的启动维护流程内执行）：
+默认（`MUJIAN_WORK_DB` 未设置或为 `auto`）：启动维护自动检查共享库
+`meta.storage_layout`。若是旧共享布局且没有回退标记，就自动迁移全部作品并
+激活 v2；已是 `work-v2` 则为空操作。首次升级后的启动会完成这次一次性迁移。
 
-   ```powershell
-   $env:MUJIAN_WORK_DB = "1"        # 迁移并启用 v2（已启用时为空操作）
-   $env:MUJIAN_WORK_DB = "rollback" # 回退到共享布局
-   ```
+可用环境变量覆盖：
 
-   布局写入共享库 `meta.storage_layout`，之后不带开关重启仍保持当前布局。
-   不设置开关时保持已有布局不动；v1.0.7 的数据库默认仍是共享布局。
-   桌面版默认延迟启动，自动切换发生在前台窗口已可交互之后；真实的大型旧库
-   首次切换更推荐停掉应用后用下面的运维脚本，或在确认没有并发编辑时使用开关。
+| 值 | 行为 |
+| --- | --- |
+| 未设置 / `auto` | 默认；未启用则自动迁移并启用 |
+| `1` / `activate` / `v2` / `on` / `force` | 强制迁移并启用（可越过回退标记） |
+| `rollback` / `legacy` | 回退到共享布局，并写入持久回退标记 |
+| `0` / `off` / `shared` / `disable` | 本次启动不自动切换（不回退已有 v2） |
+
+布局写入共享库 `meta.storage_layout`，之后不带开关重启仍保持当前布局。
+**回退过的库不会被默认启动再次自动迁移**：回退会写入
+`meta.work_db_auto_disabled=1`，需要再次启用时用 `MUJIAN_WORK_DB=1` 强制激活
+（激活成功会清除该标记）。
+
+桌面版默认延迟启动，因此首次自动迁移发生在后台线程、窗口已可交互之后。
+`SwitchGate` 保证并发安全：普通 API 请求在迁移/回退期间等待（先等待已进入
+的请求完成，再独占迁移），`/api/health` 与 `/api/startup-status` 绕过闸门，
+窗口与就绪检查不被长迁移卡住；迁移完成后的请求直接读取新布局，不会把
+迁移过程中的编辑写进随后清空的旧共享重表。迁移后的启动维护与 v1.0.7 一样
+在后台进行，不阻塞普通数据请求。手动 `activate` / `rollback` 仍建议停止
+应用后用维护脚本或在启动开关中进行。
 
 2. 应用停止时使用运维脚本（`reader-data` 一般位于
    `InterludeData/reader-data`）：
@@ -132,7 +146,7 @@ python -X utf8 -m unittest discover -s tests -p "test_*.py"
 python -X utf8 scripts/benchmark_work_database.py
 ```
 
-一次实测（合成 10,000 部空作品 + 各自有效工作库）：
-create_app 约 99 ms；`/api/health` 约 12 ms；`/api/library/tree` 约 436 ms；
-`/api/library/rail/scenes` 约 51 ms；补齐轻量目录后 `/api/games` 约 1,096 ms、
-`/api/overview` 约 1,080 ms（此前逐部开工作库约 202 秒）。
+一次实测（合成 10,000 部空作品 + 各自有效工作库，默认启用与请求闸门就位后）：
+create_app 约 181 ms；`/api/health` 约 17 ms；`/api/library/tree` 约 471 ms；
+`/api/library/rail/scenes` 约 57 ms；补齐轻量目录后 `/api/games` 约 1,105 ms、
+`/api/overview` 约 1,086 ms（此前逐部开工作库约 202 秒）。

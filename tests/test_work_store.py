@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -103,11 +106,16 @@ def _make_library(base: Path) -> Path:
     return data
 
 
-def _make_app(base: Path, data: Path):
-    return create_app(
-        data_dir=data, dist_dir=base / "empty-dist", auto_import=True,
-        web_dir=ROOT / "src" / "mujian" / "web_dist",
-    )
+def _make_app(base: Path, data: Path, work_db_env: str | None = None):
+    def build():
+        return create_app(
+            data_dir=data, dist_dir=base / "empty-dist", auto_import=True,
+            web_dir=ROOT / "src" / "mujian" / "web_dist",
+        )
+    if work_db_env is None:
+        return build()
+    with patch.dict(os.environ, {"MUJIAN_WORK_DB": work_db_env}):
+        return build()
 
 
 def _norm(value):
@@ -129,7 +137,8 @@ class WorkStoreTests(unittest.TestCase):
         self.data = _make_library(self.base)
         self.db = self.data / "mujian.sqlite3"
         self.library = self.data / "library"
-        self.app = _make_app(self.base, self.data)
+        # 多数用例要先构造一个真实的 v1 共享库布局再手工激活，因此显式跳过自动迁移。
+        self.app = _make_app(self.base, self.data, "0")
         self.client = TestClient(self.app)
         self.assertEqual(self.app.state.startup_info["errors"], [])
         # 建立跨作品数据：书签、阅读进度、自定义场景、台词修改。
@@ -553,6 +562,142 @@ class WorkStoreTests(unittest.TestCase):
         finally:
             conn.close()
         self.assertTrue(is_work_database(work_database_path(self.library, "g1")))
+
+    def test_default_startup_activates_v2_and_rollback_opts_out(self):
+        conn = sqlite3.connect(self.db)
+        try:
+            self.assertEqual(storage_layout(conn), "shared-v1")
+        finally:
+            conn.close()
+        app_default = _make_app(self.base, self.data, "auto")
+        self.assertEqual(app_default.state.startup_info["errors"], [])
+        conn = sqlite3.connect(self.db)
+        try:
+            self.assertEqual(storage_layout(conn), WORK_LAYOUT)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM lines").fetchone()[0], 0)
+        finally:
+            conn.close()
+        self.assertTrue(is_work_database(work_database_path(self.library, "g1")))
+        client_default = TestClient(app_default)
+        self.assertEqual(client_default.get("/api/search?q=星光").json()["total"], 4)
+        self.assertEqual(client_default.get("/api/bookmarks").json()["total"], 2)
+
+        # 回退会写持久 opt-out：之后不带开关的默认启动不会再次自动迁移。
+        rolled = rollback_work_databases(self.db, self.library)
+        self.assertTrue(rolled["rolled_back"])
+        app_legacy = _make_app(self.base, self.data, "auto")
+        self.assertEqual(app_legacy.state.startup_info["errors"], [])
+        conn = sqlite3.connect(self.db)
+        try:
+            self.assertEqual(storage_layout(conn), "shared-v1")
+        finally:
+            conn.close()
+        self.assertNotIn("work_db", app_legacy.state.startup_info)
+        client_legacy = TestClient(app_legacy)
+        self.assertEqual(client_legacy.get("/api/search?q=星光").json()["total"], 4)
+        self.assertEqual(client_legacy.get("/api/lines/L1_aaaaaa").json()["line"]["text"], "星光照耀着山谷")
+
+        # 显式强制开关可以越过 opt-out 重新激活 v2。
+        app_force = _make_app(self.base, self.data, "1")
+        self.assertEqual(app_force.state.startup_info["errors"], [])
+        conn = sqlite3.connect(self.db)
+        try:
+            self.assertEqual(storage_layout(conn), WORK_LAYOUT)
+        finally:
+            conn.close()
+
+    def test_default_deferred_activation_gates_data_requests(self):
+        import mujian.server.app as app_module
+        from mujian.server.work_database import activate_work_databases as real_activate
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_activate(db_path, library_root):
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("测试未释放激活")
+            return real_activate(db_path, library_root)
+
+        with patch.object(app_module, "activate_work_databases", side_effect=slow_activate), patch.dict(
+            os.environ,
+            {"MUJIAN_WORK_DB": "auto", "MUJIAN_DEFER_STARTUP": "1", "MUJIAN_DEFER_STARTUP_DELAY": "0.05"},
+        ):
+            app = create_app(
+                data_dir=self.data, dist_dir=self.base / "empty-dist", auto_import=True,
+                web_dir=ROOT / "src" / "mujian" / "web_dist", defer_startup=True,
+            )
+            self.assertEqual(app.state.startup_info["phase"], "queued")
+            self.assertTrue(started.wait(3))
+            try:
+                # health 绕过迁移闸门，窗口/就绪检查不会被长时间迁移卡住。
+                health_result = {}
+                health_thread = threading.Thread(target=lambda: health_result.setdefault("r", TestClient(app).get("/api/health")))
+                health_thread.start()
+                health_thread.join(1.5)
+                self.assertFalse(health_thread.is_alive())
+                self.assertEqual(health_result["r"].status_code, 200)
+                # 数据请求在独占迁移期间等待，不会读写旧共享库。
+                tree_result = {}
+                tree_thread = threading.Thread(target=lambda: tree_result.setdefault("r", TestClient(app).get("/api/library/tree")))
+                tree_thread.start()
+                time.sleep(0.2)
+                self.assertTrue(tree_thread.is_alive())
+                self.assertEqual(app.state.work_switch_gate._blocked, True)
+            finally:
+                release.set()
+            tree_thread.join(10)
+            self.assertFalse(tree_thread.is_alive())
+            self.assertEqual(tree_result["r"].status_code, 200)
+            deadline = time.time() + 5
+            while app.state.startup_info["phase"] != "done" and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(app.state.startup_info["phase"], "done")
+            self.assertEqual(app.state.startup_info["errors"], [])
+            conn = sqlite3.connect(self.db)
+            try:
+                self.assertEqual(storage_layout(conn), WORK_LAYOUT)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM lines").fetchone()[0], 0)
+            finally:
+                conn.close()
+
+    def test_switch_gate_waits_for_active_readers(self):
+        from mujian.server.store import SwitchGate
+
+        gate = SwitchGate()
+        gate.enter()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def writer():
+            with gate.exclusive():
+                entered.set()
+                release.wait(2)
+
+        def waiter():
+            gate.enter()
+            gate.leave()
+
+        writer_thread = threading.Thread(target=writer)
+        writer_thread.start()
+        deadline = time.time() + 2
+        while not gate._blocked and time.time() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(gate._blocked)
+        self.assertFalse(entered.is_set())
+        waited = threading.Event()
+        waiter_thread = threading.Thread(target=lambda: (waiter(), waited.set()))
+        waiter_thread.start()
+        time.sleep(0.05)
+        self.assertFalse(waited.is_set())
+        gate.leave()
+        self.assertTrue(entered.wait(2))
+        self.assertFalse(waited.is_set())
+        release.set()
+        writer_thread.join(2)
+        self.assertFalse(writer_thread.is_alive())
+        self.assertTrue(waited.wait(2))
+        waiter_thread.join(2)
 
 
 if __name__ == "__main__":

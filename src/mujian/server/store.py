@@ -11,9 +11,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import sqlite3
+import threading
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Dict, Iterator, List, Optional, Union
 
 from .db import connect
 from .work_database import (
@@ -169,3 +171,46 @@ def shared_conn(source: ConnectionLike) -> sqlite3.Connection:
     if isinstance(source, LibraryStore):
         return source.shared
     return source
+
+
+class SwitchGate:
+    """数据库布局切换闸门：请求可并发进入，自动迁移/回退独占执行。
+
+    桌面版默认延迟启动，自动激活发生在前台窗口可交互之后。开启自动迁移时：
+    - 普通 API 请求调用 :meth:`enter` / :meth:`leave`（中间件持有到响应结束）；
+    - 启动线程在切换与维护期间调用 :meth:`exclusive`；
+    - 独占期间新请求等待，已进入的请求先完成，然后再从共享库一致地迁移。
+    切换完成后读取共享库 meta 的新布局，不会出现“迁移中修改旧库、切换后丢失”。
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._blocked = False
+        self._active = 0
+
+    def enter(self) -> None:
+        with self._cond:
+            while self._blocked:
+                self._cond.wait()
+            self._active += 1
+
+    def leave(self) -> None:
+        with self._cond:
+            self._active = max(0, self._active - 1)
+            if self._active == 0:
+                self._cond.notify_all()
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        with self._cond:
+            while self._blocked:
+                self._cond.wait()
+            self._blocked = True
+            while self._active > 0:
+                self._cond.wait()
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._blocked = False
+                self._cond.notify_all()
