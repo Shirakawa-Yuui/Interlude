@@ -17,7 +17,7 @@ if str(SRC) not in sys.path:
 
 from fastapi.testclient import TestClient
 
-from mujian.package_files import read_jsonl, resolve_jsonl_path
+from mujian.package_files import compress_jsonl, filter_jsonl_by_scene, read_jsonl, resolve_jsonl_path, write_jsonl
 from mujian.package_validator import validate_package_dir
 from mujian.server.app import create_app
 from mujian.server.storage_optimize import PACKAGE_GZIP_FLAG, RAW_CONTEXT_FLAG
@@ -106,6 +106,23 @@ class StorageOptimizationTests(unittest.TestCase):
 
     def tearDown(self):
         self._td.cleanup()
+
+    def test_filter_jsonl_by_scene_works_on_plain_and_gzip(self):
+        target = self.base / "filter-case.jsonl"
+        records = [
+            {"scene_id": "s1", "text": "keep", "needs_review": True},
+            {"scene_id": "s2", "text": "drop 1", "needs_review": False},
+            {"scene_id": "s1", "text": "keep 2", "needs_review": False},
+            {"scene_id": "s2", "text": "drop 2", "needs_review": True},
+        ]
+        write_jsonl(target, records)
+        kept, removed, review = filter_jsonl_by_scene(target, "s2")
+        self.assertEqual((kept, removed, review), (2, 2, 1))
+        self.assertEqual(read_jsonl(target), [records[0], records[2]])
+        compress_jsonl(target)
+        kept, removed, review = filter_jsonl_by_scene(target, "s1")
+        self.assertEqual((kept, removed, review), (0, 2, 0))
+        self.assertEqual(read_jsonl(target), [])
 
     def test_startup_compacts_existing_v1_library_and_preserves_api_and_export(self):
         app = _make_app(self.base, self.data)

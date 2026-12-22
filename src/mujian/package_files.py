@@ -13,10 +13,14 @@ import gzip
 import json
 import os
 from pathlib import Path
+import re
 import shutil
-from typing import Any, Iterable, Iterator, List, Optional
+from typing import Any, Iterable, Iterator, List, Optional, Tuple
 
 JSONL_NAMES = ("textpack.jsonl", "line_uid_map.jsonl")
+
+_SCENE_ID_RE = re.compile(rb'"scene_id"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_NEEDS_REVIEW_RE = re.compile(rb'"needs_review"\s*:\s*(?:true|1)\b')
 
 
 def _path(value: Path | str) -> Path:
@@ -103,6 +107,68 @@ def write_jsonl(path: Path | str, records: Iterable[Any], *, compress: Optional[
         other.unlink()
     except FileNotFoundError:
         pass
+
+
+def filter_jsonl_by_scene(path: Path | str, scene_id: str, *, compresslevel: int = 1) -> Tuple[int, int, int]:
+    """流式删除某个章节的文本包行，保留其余行的原始 JSON 字节。
+
+    删除章节不需要解码/重编码 4 万多行 JSON；这里直接按原始字节过滤并按原
+    存储格式（明文或 .gz）原子写回。返回 ``(保留行数, 删除行数, 保留的待审行数)``。
+    """
+    p = _path(path)
+    actual = resolve_jsonl_path(p)
+    if actual is None:
+        raise FileNotFoundError(str(path))
+    compressed = actual.suffix.lower() == ".gz"
+    target = actual
+    tmp = target.with_name(target.name + f".tmp-{os.getpid()}")
+    wanted = str(scene_id).encode("utf-8")
+    kept = removed = kept_review = 0
+
+    def process(src: Any, dst: Any) -> None:
+        nonlocal kept, removed, kept_review
+        for raw in src:
+            if not raw.strip():
+                continue
+            match = _SCENE_ID_RE.search(raw)
+            is_target = False
+            if match:
+                token = match.group(1)
+                if token == wanted:
+                    is_target = True
+                elif b"\\" in token:
+                    try:
+                        is_target = json.loads(b'"' + token + b'"') == scene_id
+                    except (ValueError, UnicodeDecodeError):
+                        is_target = False
+            if is_target:
+                removed += 1
+                continue
+            kept += 1
+            if _NEEDS_REVIEW_RE.search(raw):
+                kept_review += 1
+            dst.write(raw if raw.endswith(b"\n") else raw + b"\n")
+
+    try:
+        if compressed:
+            with gzip.open(actual, "rb") as src, tmp.open("wb") as raw_out:
+                with gzip.GzipFile(fileobj=raw_out, mode="wb", compresslevel=compresslevel, mtime=0) as dst:
+                    process(src, dst)
+        else:
+            with actual.open("rb") as src, tmp.open("wb") as dst:
+                process(src, dst)
+        tmp.replace(target)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+    other = compressed_path(p) if not compressed else p
+    try:
+        other.unlink()
+    except FileNotFoundError:
+        pass
+    return kept, removed, kept_review
 
 
 def compress_jsonl(path: Path | str, *, compresslevel: int = 6) -> bool:

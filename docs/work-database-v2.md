@@ -94,6 +94,10 @@ open + validate + ATTACH。v2.1 起在共享库维护两类派生索引（工作
   `storage_package_gzip_v1` / `storage_raw_context_v1`；首次运行完成压缩、
   规范化与工作库 `VACUUM`，之后启动为无操作。新导入直接按新格式写入，不需要
   重导。停止使用旧 `MUJIAN_WORK_DB=0` 时保持旧存储语义。
+- **删除章节**：`filter_jsonl_by_scene()` 按行字节流过滤 `textpack` 并保留其余
+  原始 JSON 字节（不再逐行 JSON 解码/重编码整份 60 MB 文本包）；只删除受影响
+  的 `line_directory` 行，不重建整个行目录；原文上下文表保持不变，仅清理不再
+  被引用的源文件条目。5,474 行章节的删除在测试副本上从约 5.1 秒降到 1.5 秒。
 
 按本机 3 部实际作品副本验证：reader-data 从 355.73 MiB 降到 141.97 MiB；
 81,913 句的 raw_context 重建全部一致。

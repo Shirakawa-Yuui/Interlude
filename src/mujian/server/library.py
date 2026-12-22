@@ -11,7 +11,7 @@ import tempfile
 from typing import Any, Dict, List, Optional
 
 from ..package_validator import PackageValidationError, validate_package_dir
-from ..package_files import decompress_jsonl, read_jsonl, write_jsonl
+from ..package_files import decompress_jsonl, filter_jsonl_by_scene
 from .analytics import rebuild_preaggregates
 from .db import utcnow
 from .game_catalog import refresh_game_catalog
@@ -25,7 +25,6 @@ from .containers import ContainerError, extract_zip_safely, write_directory_zip
 from .store import LibraryStore, game_conn, shared_conn
 from .work_database import create_empty_work_database, remove_work_database
 from .read_indexes import bump_game_revision
-from .raw_context import save_context_sources
 
 
 class LibraryError(ValueError):
@@ -381,41 +380,41 @@ def delete_chapter(source: Any, library_dir: Path | str, config_dir: Path | str,
     if len(kept_scenes) == len(scenes_obj.get("scenes", [])):
         raise LibraryError("标准包的 scenes.json 中找不到该章节")
     lines_path = pkg / "textpack.jsonl"
-    kept_lines: List[Dict[str, Any]] = []
-    removed = 0
-    for obj in read_jsonl(lines_path):
-        if obj.get("scene_id") == chapter_id:
-            removed += 1
-        else:
-            kept_lines.append(obj)
+    kept_count, removed, kept_review = filter_jsonl_by_scene(lines_path, chapter_id)
+    removed_source_paths = [str(r[0] or "") for r in conn.execute(
+        "SELECT DISTINCT source_path FROM lines WHERE game_id=? AND scene_id=?", (gid, chapter_id)
+    ).fetchall()]
     scenes_obj["scenes"] = kept_scenes
     scenes_path.write_text(json.dumps(scenes_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    write_jsonl(lines_path, kept_lines)
-    save_context_sources(conn, gid, kept_lines)
     manifest_path = pkg / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     counts = manifest.setdefault("counts", {})
-    counts["lines"] = len(kept_lines)
+    counts["lines"] = kept_count
     counts["scenes"] = len(kept_scenes)
     if isinstance(manifest.get("quality"), dict):
-        manifest["quality"]["review_lines"] = sum(1 for x in kept_lines if x.get("needs_review"))
+        manifest["quality"]["review_lines"] = kept_review
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     # V0.8 性能：不再删除整作品后 import_textpack 全量重导；只增量删除该章节的数据库行 / FTS。
-    removed_ids = [int(r["id"]) for r in conn.execute(
-        "SELECT id FROM lines WHERE game_id=? AND scene_id=?", (gid, chapter_id)
-    ).fetchall()]
-    removed_uids = [str(r["line_uid"]) for r in conn.execute(
-        "SELECT line_uid FROM lines WHERE game_id=? AND scene_id=?", (gid, chapter_id)
-    ).fetchall()]
+    removed_rows = conn.execute(
+        "SELECT id, line_uid FROM lines WHERE game_id=? AND scene_id=?", (gid, chapter_id)
+    ).fetchall()
+    removed_ids = [int(r["id"]) for r in removed_rows]
+    removed_uids = [str(r["line_uid"]) for r in removed_rows]
     if removed_ids:
         conn.executemany("DELETE FROM lines_fts WHERE rowid=?", [(i,) for i in removed_ids])
     conn.execute("DELETE FROM line_overrides WHERE game_id=? AND line_uid IN (SELECT line_uid FROM lines WHERE game_id=? AND scene_id=?)", (gid, gid, chapter_id))
     conn.execute("DELETE FROM lines WHERE game_id=? AND scene_id=?", (gid, chapter_id))
-    conn.execute("DELETE FROM line_directory WHERE game_id=?", (gid,))
-    conn.execute(
-        "INSERT OR IGNORE INTO line_directory(line_uid,game_id) SELECT line_uid,game_id FROM lines WHERE game_id=?",
-        (gid,),
-    )
+    if removed_uids:
+        conn.executemany("DELETE FROM line_directory WHERE line_uid=?", [(u,) for u in removed_uids])
+    # 原文上下文表不需要为每次删章节重建；只有整份原文文件不再被任何剩余台词引用时才清掉。
+    for source_path in removed_source_paths:
+        still_used = conn.execute(
+            "SELECT 1 FROM lines WHERE game_id=? AND source_path=? LIMIT 1", (gid, source_path)
+        ).fetchone()
+        if still_used is None:
+            conn.execute(
+                "DELETE FROM line_raw_context_files WHERE game_id=? AND source_path=?", (gid, source_path)
+            )
     conn.execute("DELETE FROM chapter_progress WHERE game_id=? AND scene_id=?", (gid, chapter_id))
     conn.execute("DELETE FROM scenes WHERE id=? AND game_id=?", (chapter_id, gid))
     conn.execute("""
@@ -437,4 +436,4 @@ def delete_chapter(source: Any, library_dir: Path | str, config_dir: Path | str,
         pass
     refresh_game_catalog(conn, gid)
     bump_game_revision(conn, gid)
-    return {"game_id": gid, "chapter_id": chapter_id, "removed_lines": removed, "remaining_lines": len(kept_lines), "remaining_chapters": len(kept_scenes)}
+    return {"game_id": gid, "chapter_id": chapter_id, "removed_lines": removed, "remaining_lines": kept_count, "remaining_chapters": len(kept_scenes)}
