@@ -734,6 +734,124 @@ def create_app(
             }
         return {"progress": None}
 
+    @app.get("/api/reading/state/latest")
+    def get_reading_state_latest(store=Depends(get_store)):
+        """Return the single latest reading-view snapshot, validated against current data."""
+        shared = store.shared
+        row = shared.execute("SELECT * FROM reader_state WHERE id=1").fetchone()
+        if not row:
+            return {"state": None}
+        game_id = str(row["game_id"])
+        if not shared.execute("SELECT 1 FROM games WHERE id=?", (game_id,)).fetchone():
+            return {"state": None}
+        chapter_id = str(row["chapter_id"]) if row["chapter_id"] else None
+        scroll_uid = str(row["scroll_line_uid"]) if row["scroll_line_uid"] else None
+        cursor_uid = str(row["cursor_line_uid"]) if row["cursor_line_uid"] else None
+        if chapter_id:
+            if not shared.execute(
+                "SELECT 1 FROM scenes WHERE id=? AND game_id=?", (chapter_id, game_id)
+            ).fetchone():
+                return {"state": None}
+            try:
+                wconn = store.for_game(game_id)
+                for uid in (scroll_uid, cursor_uid):
+                    if uid is None:
+                        continue
+                    line = wconn.execute(
+                        "SELECT scene_id FROM lines WHERE line_uid=? AND game_id=?", (uid, game_id)
+                    ).fetchone()
+                    if not line or str(line["scene_id"]) != chapter_id:
+                        return {"state": None}
+            except Exception:
+                return {"state": None}
+        elif scroll_uid or cursor_uid:
+            return {"state": None}
+        return {"state": {
+            "game_id": game_id,
+            "chapter_id": chapter_id,
+            "scroll_line_uid": scroll_uid,
+            "scroll_line_ratio": float(row["scroll_line_ratio"]),
+            "scroll_top": row["scroll_top"],
+            "cursor_line_uid": cursor_uid,
+            "updated_at": row["updated_at"],
+        }}
+
+    @app.put("/api/reading/state")
+    def put_reading_state(payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
+        """Persist scroll anchor and cursor separately; legacy progress is synchronized on anchor writes."""
+        shared = store.shared
+        game_id = str(payload.get("game_id") or "").strip()
+        if not game_id:
+            raise HTTPException(status_code=422, detail="缺少作品")
+        _require_game(shared, game_id)
+        chapter_raw = payload.get("chapter_id")
+        chapter_id = str(chapter_raw) if chapter_raw else None
+        if chapter_id and not shared.execute(
+            "SELECT 1 FROM scenes WHERE id=? AND game_id=?", (chapter_id, game_id)
+        ).fetchone():
+            raise HTTPException(status_code=422, detail="章节不存在")
+
+        def checked_line(field: str) -> Optional[str]:
+            value = payload.get(field)
+            if not value:
+                return None
+            uid = str(value)
+            if not chapter_id:
+                raise HTTPException(status_code=422, detail=f"{field} 需要章节")
+            line = store.for_game(game_id).execute(
+                "SELECT scene_id FROM lines WHERE line_uid=? AND game_id=?", (uid, game_id)
+            ).fetchone()
+            if not line or str(line["scene_id"]) != chapter_id:
+                raise HTTPException(status_code=422, detail=f"{field} 不在指定章节内")
+            return uid
+
+        scroll_uid = checked_line("scroll_line_uid")
+        cursor_uid = checked_line("cursor_line_uid")
+        try:
+            ratio = float(payload.get("scroll_line_ratio", 0.5))
+        except (TypeError, ValueError):
+            ratio = 0.5
+        if ratio != ratio or ratio in (float("inf"), float("-inf")):
+            ratio = 0.5
+        ratio = max(-10.0, min(10.0, ratio))
+        scroll_top: Optional[float] = None
+        if payload.get("scroll_top") is not None:
+            try:
+                scroll_top = max(0.0, float(payload["scroll_top"]))
+            except (TypeError, ValueError):
+                scroll_top = None
+        now = utcnow()
+        shared.execute(
+            """
+            INSERT INTO reader_state(id, game_id, chapter_id, scroll_line_uid, scroll_line_ratio, scroll_top, cursor_line_uid, updated_at)
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                game_id=excluded.game_id, chapter_id=excluded.chapter_id,
+                scroll_line_uid=excluded.scroll_line_uid, scroll_line_ratio=excluded.scroll_line_ratio,
+                scroll_top=excluded.scroll_top, cursor_line_uid=excluded.cursor_line_uid,
+                updated_at=excluded.updated_at
+            """,
+            (game_id, chapter_id, scroll_uid, ratio, scroll_top, cursor_uid, now),
+        )
+        # Keep existing per-chapter / per-game progress APIs in sync with the scroll anchor.
+        if chapter_id and scroll_uid:
+            shared.execute(
+                """INSERT INTO reading_progress(game_id,line_uid,updated_at) VALUES (?,?,?)
+                ON CONFLICT(game_id) DO UPDATE SET line_uid=excluded.line_uid, updated_at=excluded.updated_at""",
+                (game_id, scroll_uid, now),
+            )
+            shared.execute(
+                """INSERT INTO chapter_progress(game_id,scene_id,line_uid,updated_at) VALUES (?,?,?,?)
+                ON CONFLICT(game_id,scene_id) DO UPDATE SET line_uid=excluded.line_uid, updated_at=excluded.updated_at""",
+                (game_id, chapter_id, scroll_uid, now),
+            )
+        store.commit()
+        return {"state": {
+            "game_id": game_id, "chapter_id": chapter_id,
+            "scroll_line_uid": scroll_uid, "scroll_line_ratio": ratio,
+            "scroll_top": scroll_top, "cursor_line_uid": cursor_uid, "updated_at": now,
+        }}
+
     @app.put("/api/games/{game_id}/progress")
     def put_progress(game_id: str, payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
         shared = store.shared

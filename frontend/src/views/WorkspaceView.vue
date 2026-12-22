@@ -6,7 +6,7 @@ import {
 } from 'lucide-vue-next'
 import { api, ApiError, errorMessage } from '../api'
 import { appState, applyV3Theme, resetAppearanceColors, setNightColor, setThemeAccent, v3Toast } from '../v3'
-import type { BookmarkItem, BuiltScene, CharacterData, CleaningPackItem, CustomScene, GameTreeItem, LineData, ReaderGame } from '../types'
+import type { BookmarkItem, BuiltScene, CharacterData, CleaningPackItem, CustomScene, GameTreeItem, LineData, ReaderGame, ReadingSnapshot } from '../types'
 import WsLeftSidebar from '../components/workspace/WsLeftSidebar.vue'
 import WsRightRail from '../components/workspace/WsRightRail.vue'
 import ReaderPane from '../components/workspace/ReaderPane.vue'
@@ -35,6 +35,8 @@ const selectedChapterId = ref<string | null>(null)
 const selectedCharacterId = ref<string | null>(null)
 const activeSceneId = ref<string | null>(null)
 const progressByChapter = ref<Record<string, string>>({})
+const readerPaneRef = ref<any>(null)
+const pendingRestoreState = ref<ReadingSnapshot | null>(null)
 const focusLineUid = ref<string | null>(null)
 const focusNonce = ref(0)
 const restoreSearch = ref<{ q: string; searchBy: 'text' | 'character' } | null>(null)
@@ -62,6 +64,9 @@ const updateBusy = ref(false)
 const updateMessage = ref('')
 const desktopUpdateSupported = computed(() => !!window.mujian?.checkUpdate)
 let startupWatchStopped = false
+let stateSaveTimer: number | undefined
+let pendingStateWrite: ReadingSnapshot | null = null
+let stateWriteChain: Promise<void> = Promise.resolve()
 const bootError = ref('')
 const contextMenu = ref<ContextMenuState | null>(null)
 const ctxMenuEl = ref<HTMLElement | null>(null)
@@ -347,24 +352,94 @@ async function reloadAll(preferGameId?: string, forceChapterReload = false): Pro
   } catch (e) { bootError.value = errorMessage(e); v3Toast(bootError.value, 'error') }
 }
 type LastReadingPoint = { game_id?: string; scene_id?: string | null; line_uid?: string | null }
-async function resumeLastReading(last?: LastReadingPoint | null): Promise<void> {
-  // 启动时只有“上次作品”记录；再向服务端取该作品最近一次阅读点，恢复到对应章节。
+function baseReadingSnapshot(gameId: string, chapterId: string | null): ReadingSnapshot {
+  return {
+    game_id: gameId, chapter_id: chapterId,
+    scroll_line_uid: null, scroll_line_ratio: 0.5, scroll_top: null, cursor_line_uid: null,
+  }
+}
+function queueReadingSnapshot(snapshot: ReadingSnapshot): void {
+  pendingStateWrite = snapshot
+  if (stateSaveTimer) window.clearTimeout(stateSaveTimer)
+  stateSaveTimer = window.setTimeout(() => {
+    stateSaveTimer = undefined
+    const pending = pendingStateWrite
+    pendingStateWrite = null
+    if (pending) void writeReadingSnapshot(pending)
+  }, 80)
+}
+function writeReadingSnapshot(snapshot: ReadingSnapshot): Promise<void> {
+  stateWriteChain = stateWriteChain.catch(() => {}).then(async () => {
+    try { await api.put('/api/reading/state', snapshot) } catch { /* 下次状态变化或关闭前再次尝试 */ }
+  })
+  return stateWriteChain
+}
+function onReadingStateChanged(snapshot: ReadingSnapshot): void {
+  if (snapshot.game_id !== selectedGameId.value || snapshot.chapter_id !== selectedChapterId.value) return
+  if (pendingRestoreState.value && pendingRestoreState.value.game_id === snapshot.game_id
+    && pendingRestoreState.value.chapter_id === snapshot.chapter_id) pendingRestoreState.value = null
+  if (snapshot.chapter_id && snapshot.scroll_line_uid) {
+    progressByChapter.value = { ...progressByChapter.value, [snapshot.chapter_id]: snapshot.scroll_line_uid }
+  }
+  queueReadingSnapshot(snapshot)
+}
+async function flushReadingState(): Promise<void> {
+  if (stateSaveTimer) { window.clearTimeout(stateSaveTimer); stateSaveTimer = undefined }
+  if (pendingStateWrite) {
+    const pending = pendingStateWrite
+    pendingStateWrite = null
+    void writeReadingSnapshot(pending)
+  }
+  let current: ReadingSnapshot | null = null
+  if (mode.value === 'dialogue' && selectedGameId.value) {
+    if (selectedChapterId.value) {
+      const measured = readerPaneRef.value?.measureReadingState?.() as ReadingSnapshot | null | undefined
+      current = measured && measured.game_id === selectedGameId.value && measured.chapter_id === selectedChapterId.value
+        ? measured : baseReadingSnapshot(selectedGameId.value, selectedChapterId.value)
+    } else {
+      current = baseReadingSnapshot(selectedGameId.value, null)
+    }
+  }
+  if (current) await writeReadingSnapshot(current)
+  else await stateWriteChain
+}
+async function loadReadingSnapshot(): Promise<ReadingSnapshot | null> {
+  try {
+    const res = await api.get<{ state?: ReadingSnapshot | null }>('/api/reading/state/latest')
+    if (res.state) return res.state
+  } catch { /* 旧后端或未迁移数据库：退回旧阅读进度 */ }
+  try {
+    const res = await api.get<{ progress?: LastReadingPoint | null }>('/api/reading/latest')
+    const progress = res.progress
+    if (progress?.game_id && progress.scene_id && progress.line_uid) {
+      return {
+        ...baseReadingSnapshot(progress.game_id, progress.scene_id),
+        scroll_line_uid: progress.line_uid,
+      }
+    }
+  } catch { /* 没有阅读记录 */ }
+  return null
+}
+async function resumeLastReading(snapshot: ReadingSnapshot | null): Promise<void> {
   const gid = selectedGameId.value
   if (!gid || selectedChapterId.value || activeSceneId.value) return
   try {
-    let progress: LastReadingPoint | null | undefined = last && last.game_id === gid ? last : null
-    if (!progress) {
+    let restore = snapshot && snapshot.game_id === gid ? snapshot : null
+    if (!restore) {
       const res = await api.get<{ progress?: { scene_id?: string | null; line_uid?: string | null } | null }>(`/api/games/${gid}/progress`)
-      progress = res.progress ? { game_id: gid, ...res.progress } : null
+      const progress = res.progress
+      if (progress?.scene_id && progress.line_uid) {
+        restore = { ...baseReadingSnapshot(gid, progress.scene_id), scroll_line_uid: progress.line_uid }
+      }
     }
-    const sceneId = progress?.scene_id
-    const lineUid = progress?.line_uid
-    if (!sceneId || !lineUid) return
+    if (!restore?.chapter_id) return
     const chapters = chaptersByGame.value[gid] || []
-    if (!chapters.some((ch) => ch.id === sceneId)) return
-    // 恢复使用全局最近阅读点，避免章节级映射滞后时回到更早的台词。
-    progressByChapter.value = { ...progressByChapter.value, [sceneId]: lineUid }
-    selectedChapterId.value = sceneId
+    if (!chapters.some((ch) => ch.id === restore.chapter_id)) return
+    if (restore.scroll_line_uid) {
+      progressByChapter.value = { ...progressByChapter.value, [restore.chapter_id]: restore.scroll_line_uid }
+    }
+    pendingRestoreState.value = restore
+    selectedChapterId.value = restore.chapter_id
     selectedCharacterId.value = null
     readerNonce.value++
   } catch { /* 没有进度或接口失败时保持作品总览 */ }
@@ -372,13 +447,9 @@ async function resumeLastReading(last?: LastReadingPoint | null): Promise<void> 
 async function boot() {
   booting.value = true; bootError.value = ''
   try {
-    let latest: LastReadingPoint | null = null
-    try {
-      const res = await api.get<{ progress?: LastReadingPoint | null }>('/api/reading/latest')
-      latest = res.progress || null
-    } catch { /* 没有阅读记录或旧后端：下面直接载入首个作品 */ }
-    await reloadAll(latest?.game_id)
-    await resumeLastReading(latest)
+    const snapshot = await loadReadingSnapshot()
+    await reloadAll(snapshot?.game_id)
+    await resumeLastReading(snapshot)
   }
   catch (e) { bootError.value = errorMessage(e) }
   finally { booting.value = false }
@@ -439,21 +510,25 @@ function resetColors() { resetAppearanceColors(); v3Toast('已恢复默认配色
 function selectGame(gid: string) {
   selectedGameId.value = gid; selectedChapterId.value = null; selectedCharacterId.value = null; activeSceneId.value = null
   selectedAnalysisChapterIds.value = []; analysisAnchorId.value = null
+  pendingRestoreState.value = null
   focusLineUid.value = null; restoreSearch.value = null; readerNonce.value++
   if (!expanded.value.includes(gid)) expanded.value = [...expanded.value, gid]
   if (mode.value === 'character') void loadCharacters(gid)
   else void ensureChapters(gid)
   persistLast()
+  if (mode.value === 'dialogue') queueReadingSnapshot(baseReadingSnapshot(gid, null))
 }
 function selectChapter(gid: string, cid: string) {
   const sameChapter = selectedGameId.value === gid && selectedChapterId.value === cid && mode.value === 'dialogue'
   selectedGameId.value = gid; selectedChapterId.value = cid; selectedCharacterId.value = null; activeSceneId.value = null
   selectedAnalysisChapterIds.value = []; analysisAnchorId.value = null
+  pendingRestoreState.value = null
   focusLineUid.value = null; restoreSearch.value = null
   if (sameChapter) readerNonce.value++
   if (!expanded.value.includes(gid)) expanded.value = [...expanded.value, gid]
   void ensureChapters(gid)
   persistLast()
+  if (mode.value === 'dialogue') queueReadingSnapshot(baseReadingSnapshot(gid, cid))
 }
 function selectAnalysisChapter(payload: { gameId: string; chapterId: string }) {
   selectedGameId.value = payload.gameId; selectedChapterId.value = null; selectedCharacterId.value = null; activeSceneId.value = null
@@ -871,6 +946,7 @@ async function openUpdateRepository() {
   window.open('https://github.com/Shirakawa-Yuui/Interlude', '_blank', 'noopener,noreferrer')
 }
 onMounted(async () => {
+  ;(window as any).__mujianFlushReadingState = flushReadingState
   window.addEventListener('click', closeMenus)
   window.addEventListener('keydown', onWorkspaceKey)
   window.addEventListener('dragend', resetSidebarFileDrag)
@@ -889,6 +965,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWorkspaceKey)
   window.removeEventListener('dragend', resetSidebarFileDrag)
   if (railDebounce) window.clearTimeout(railDebounce)
+  if (stateSaveTimer) window.clearTimeout(stateSaveTimer)
+  delete (window as any).__mujianFlushReadingState
   railSeq++
 })
 </script>
@@ -961,12 +1039,15 @@ onBeforeUnmount(() => {
               <button v-if="rightCollapsed" type="button" class="icon-btn sm" title="显示右侧栏" aria-label="显示右侧栏" @click="rightCollapsed = false"><PanelRightOpen :size="15" /></button>
             </div>
             <ReaderPane
+              ref="readerPaneRef"
               v-if="mode === 'dialogue'" :key="readerKey" :game="selectedGame" :chapter="selectedChapter"
               :focus-line-uid="focusLineUid" :focus-nonce="focusNonce" :restore-search="restoreSearch"
+              :restore-state="pendingRestoreState"
               :progress-by-chapter="progressByChapter" :markers-nonce="markersNonce" @select-chapter="(cid: string) => selectChapter(selectedGameId, cid)"
               :show-restore-left="leftCollapsed" :show-restore-right="rightCollapsed" :show-narration-label="showNarrationLabel" :show-scene-background="showSceneBackground"
               @restore-left="leftCollapsed = false" @restore-right="rightCollapsed = false"
               @open-line="onReaderOpenLine" @scene-created="onSceneCreated" @progress-changed="onProgressChanged"
+              @reading-state-changed="onReadingStateChanged"
               @bookmark-created="onRightChanged" @text-updated="onRightChanged" @view-character="onViewCharacter"
             />
             <CharacterPane

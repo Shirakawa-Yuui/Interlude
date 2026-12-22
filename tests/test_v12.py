@@ -270,10 +270,14 @@ class V12Tests(unittest.TestCase):
     def test_startup_refresh_preserves_reading_position(self):
         workspace = (ROOT / "frontend" / "src" / "views" / "WorkspaceView.vue").read_text(encoding="utf-8")
         reader = (ROOT / "frontend" / "src" / "components" / "workspace" / "ReaderPane.vue").read_text(encoding="utf-8")
-        self.assertIn("api.get<{ progress?: LastReadingPoint | null }>('/api/reading/latest')", workspace)
+        self.assertIn("api.get<{ state?: ReadingSnapshot | null }>('/api/reading/state/latest')", workspace)
+        self.assertIn("api.put('/api/reading/state', snapshot)", workspace)
         self.assertIn("await reloadAll(undefined, true)", workspace)
-        self.assertIn("progressByChapter.value = { ...progressByChapter.value, [sceneId]: lineUid }", workspace)
-        self.assertIn("scrollToReadingAnchor(targetLine.line_uid)", reader)
+        self.assertIn("pendingRestoreState.value = restore", workspace)
+        self.assertIn("function measureReadingState()", reader)
+        self.assertIn("scrollToReadingAnchor(uid: string, ratio = 0.5)", reader)
+        self.assertIn("restore.cursor_line_uid", reader)
+        self.assertIn("__mujianFlushReadingState", workspace)
 
     def test_arrow_keys_only_scroll_reader(self):
         reader = (ROOT / "frontend" / "src" / "components" / "workspace" / "ReaderPane.vue").read_text(encoding="utf-8")

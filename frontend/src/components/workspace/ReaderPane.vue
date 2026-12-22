@@ -7,7 +7,7 @@ import {
 import { api, errorMessage } from '../../api'
 import { appState, applyV3Theme, v3Toast } from '../../v3'
 import { addSceneCustomColor, SCENE_COLOR_PRESETS, sceneCustomColors } from '../../sceneColors'
-import type { BuiltScene, CustomScene, LineData, LineWindowResponse, ReaderGame, SceneMarker } from '../../types'
+import type { BuiltScene, CustomScene, LineData, LineWindowResponse, ReaderGame, ReadingSnapshot, SceneMarker } from '../../types'
 import LineText from '../LineText.vue'
 import Modal from '../Modal.vue'
 import { fitMenuPosition } from '../../menuPosition'
@@ -27,6 +27,7 @@ const props = defineProps<{
   focusLineUid?: string | null
   focusNonce?: number
   progressByChapter?: Record<string, string>
+  restoreState?: ReadingSnapshot | null
   restoreSearch?: RestoreSearch | null
   markersNonce?: number
   showRestoreLeft?: boolean
@@ -42,6 +43,7 @@ const emit = defineEmits<{
   (e: 'text-updated'): void
   (e: 'view-character', payload: { gameId: string; characterId: string }): void
   (e: 'progress-changed', payload: { sceneId: string; lineUid: string }): void
+  (e: 'reading-state-changed', payload: ReadingSnapshot): void
   (e: 'restore-left'): void
   (e: 'restore-right'): void
 }>()
@@ -106,13 +108,11 @@ function onSceneColorChange(e: Event) {
   addSceneCustomColor(color)
 }
 
-let saveTimer: number | undefined
+let stateReportTimer: number | undefined
 let searchTimer: number | undefined
 let flashTimer: number | undefined
 let searchSeq = 0
 let loadSeq = 0
-let pendingSaveUid = ''
-let lastScrollProgressUid = ''
 let suppressScroll = false
 let raf = 0
 let boxStart: { x: number; y: number } | null = null
@@ -123,6 +123,11 @@ let marqueeSpeed = 0
 let marqueeRaf = 0
 
 const chapter = computed(() => props.chapter)
+const initialRestoreState: ReadingSnapshot | null = props.restoreState
+  && props.restoreState.game_id === props.game.id
+  && props.restoreState.chapter_id === props.chapter?.id
+  ? props.restoreState : null
+let restoreConsumed = false
 const activeIndex = computed(() => lines.value.findIndex((l) => l.line_uid === activeUid.value))
 const activePosition = computed(() => (activeIndex.value >= 0 ? startIndex.value + activeIndex.value + 1 : 0))
 const activeLine = computed<LineData | null>(() => lines.value.find((l) => l.line_uid === activeUid.value) || null)
@@ -243,14 +248,16 @@ async function loadLines(target?: string, preserveSelection = false, forceTop = 
   if (!props.chapter) {
     lines.value = []; totalLines.value = 0; startIndex.value = 0; hasBefore.value = false; hasAfter.value = false; loading.value = false; return
   }
-  if (!preserveSelection) cancelSelection()
+  if (!preserveSelection) cancelSelection(false)
   const seq = ++loadSeq
   loading.value = true
   error.value = ''
   hasBefore.value = false; hasAfter.value = false; loadingBefore.value = false; loadingAfter.value = false
   try {
     const explicitTarget = !forceTop && !!(target || props.focusLineUid)
-    const wanted = forceTop ? '' : (target || props.focusLineUid || props.progressByChapter?.[props.chapter.id] || '')
+    const restore = !forceTop && !restoreConsumed ? initialRestoreState : null
+    const restoreScrollUid = restore?.scroll_line_uid || ''
+    const wanted = forceTop ? '' : (target || props.focusLineUid || restoreScrollUid || props.progressByChapter?.[props.chapter.id] || '')
     const params: Record<string, string | number> = { scene_id: props.chapter.id, before: 60, after: 120 }
     if (wanted) params.around_uid = wanted
     else params.limit = 120
@@ -264,7 +271,6 @@ async function loadLines(target?: string, preserveSelection = false, forceTop = 
     const found = lines.value.find((l) => l.line_uid === wanted)
     const targetLine = found || lines.value[0] || null
     if (!preserveSelection) {
-      lastScrollProgressUid = ''
       if (explicitTarget && targetLine) {
         activeUid.value = targetLine.line_uid
         selectionAnchorUid.value = targetLine.line_uid
@@ -279,15 +285,29 @@ async function loadLines(target?: string, preserveSelection = false, forceTop = 
         rangeEndUid.value = ''
         detachedSelection.value = null
       }
+      if (restore) {
+        restoreConsumed = true
+        applyRestoredCursor(restore.cursor_line_uid)
+      }
       await nextTick()
       if (targetLine) {
         window.setTimeout(() => {
+          if (restore && !explicitTarget) {
+            const restoreAnchor = restore.scroll_line_uid
+              && lines.value.some((l) => l.line_uid === restore.scroll_line_uid) ? restore.scroll_line_uid : ''
+            if (restoreAnchor) scrollToReadingAnchor(restoreAnchor, restore.scroll_line_ratio)
+            else if (restore.scroll_top !== null && restore.scroll_top !== undefined && scrollEl.value) {
+              suppressScroll = true
+              scrollEl.value.scrollTop = restore.scroll_top
+              window.setTimeout(() => { suppressScroll = false }, 180)
+            } else if (wanted) scrollToReadingAnchor(targetLine.line_uid)
+            else scrollToUid(targetLine.line_uid, false)
           // 进度保存的是固定阅读锚点（视口顶部+135px）下的台词；恢复时应放回同一位置。
-          if (wanted && !explicitTarget) scrollToReadingAnchor(targetLine.line_uid)
+          } else if (wanted && !explicitTarget) scrollToReadingAnchor(targetLine.line_uid)
           else scrollToUid(targetLine.line_uid, false)
         }, 60)
-        if (explicitTarget) saveProgress(targetLine.line_uid)
       }
+      scheduleReadingStateReport(220)
     }
   } catch (e) { if (seq === loadSeq) error.value = errorMessage(e) }
   finally { if (seq === loadSeq) loading.value = false }
@@ -355,7 +375,7 @@ function scrollToUid(uid: string, smooth = true) {
     window.setTimeout(() => { suppressScroll = false }, smooth ? 520 : 180)
   })
 }
-function scrollToReadingAnchor(uid: string) {
+function scrollToReadingAnchor(uid: string, ratio = 0.5) {
   if (!uid) return
   suppressScroll = true
   nextTick(() => {
@@ -365,7 +385,7 @@ function scrollToReadingAnchor(uid: string) {
       const box = el.getBoundingClientRect()
       const line = row.getBoundingClientRect()
       const anchorY = box.top + Math.min(135, box.height / 2)
-      el.scrollTop += line.top + line.height / 2 - anchorY
+      el.scrollTop += line.top + line.height * ratio - anchorY
     }
     window.setTimeout(() => { suppressScroll = false }, 180)
   })
@@ -375,22 +395,59 @@ function flash(uid: string) {
   if (flashTimer) window.clearTimeout(flashTimer)
   flashTimer = window.setTimeout(() => { if (flashUid.value === uid) flashUid.value = '' }, 1600)
 }
-function persistNow(uid: string) {
-  if (!uid || !props.chapter) return
-  api.put(`/api/games/${props.game.id}/progress`, { line_uid: uid, scene_id: props.chapter.id })
-    .then(() => emit('progress-changed', { sceneId: props.chapter!.id, lineUid: uid }))
-    .catch(() => {})
+function applyRestoredCursor(uid: string | null | undefined) {
+  activeUid.value = uid || ''
+  selectionAnchorUid.value = uid || ''
+  rangeStartUid.value = uid || ''
+  rangeEndUid.value = uid || ''
+  detachedSelection.value = null
 }
-function saveProgress(uid: string) {
-  if (!uid || !props.chapter) return
-  pendingSaveUid = uid
-  if (saveTimer) window.clearTimeout(saveTimer)
-  saveTimer = window.setTimeout(() => {
-    const u = pendingSaveUid
-    pendingSaveUid = ''
-    saveTimer = undefined
-    if (u) persistNow(u)
-  }, 420)
+function measureReadingState(): ReadingSnapshot | null {
+  if (!props.chapter) return null
+  const el = scrollEl.value
+  let scrollTop: number | null = null
+  let anchorUid: string | null = null
+  let ratio = 0.5
+  if (el) {
+    scrollTop = Math.round(el.scrollTop * 10) / 10
+    const box = el.getBoundingClientRect()
+    const anchorY = box.top + Math.min(135, box.height / 2)
+    const target = document.elementFromPoint(box.left + Math.min(110, box.width / 2), anchorY)
+    let row = target?.closest?.('[data-line-uid]') as HTMLElement | null
+    if (row && !el.contains(row)) row = null
+    if (!row) {
+      const rows = Array.from(el.querySelectorAll<HTMLElement>('.reader-line'))
+      row = rows.find((r) => r.getBoundingClientRect().bottom > anchorY) || rows[0] || null
+    }
+    if (row) {
+      anchorUid = row.getAttribute('data-line-uid')
+      const rect = row.getBoundingClientRect()
+      if (rect.height > 0) ratio = (anchorY - rect.top) / rect.height
+    }
+  }
+  return {
+    game_id: props.game.id,
+    chapter_id: props.chapter.id,
+    scroll_line_uid: anchorUid,
+    scroll_line_ratio: Math.round(ratio * 10000) / 10000,
+    scroll_top: scrollTop,
+    cursor_line_uid: activeUid.value || null,
+  }
+}
+function emitCurrentReadingState(): void {
+  if (!props.chapter) return
+  const state = measureReadingState()
+  if (!state) return
+  emit('reading-state-changed', state)
+  if (state.scroll_line_uid) emit('progress-changed', { sceneId: state.chapter_id!, lineUid: state.scroll_line_uid })
+}
+function scheduleReadingStateReport(delay = 420): void {
+  if (!props.chapter) return
+  if (stateReportTimer) window.clearTimeout(stateReportTimer)
+  stateReportTimer = window.setTimeout(() => {
+    stateReportTimer = undefined
+    emitCurrentReadingState()
+  }, delay)
 }
 
 function onScroll() {
@@ -403,15 +460,8 @@ function onScroll() {
     if (el.scrollTop < 240 && hasBefore.value && !loadingBefore.value) void loadBefore()
     else if (el.scrollTop + el.clientHeight > el.scrollHeight - 420 && hasAfter.value && !loadingAfter.value) void loadAfter()
     if (suppressScroll || boxSelecting.value) return
-    const r = el.getBoundingClientRect()
-    const target = document.elementFromPoint(r.left + Math.min(110, r.width / 2), r.top + Math.min(135, r.height / 2))
-    const row = target?.closest('[data-line-uid]') as HTMLElement | null
-    const uid = row?.dataset.lineUid
-    // 滚动只更新阅读进度锚点；选中的台词光标（activeUid）绝不随滚动移动。
-    if (uid && uid !== lastScrollProgressUid) {
-      lastScrollProgressUid = uid
-      saveProgress(uid)
-    }
+    // 滚动只更新时间轴位置（行内比例也变化）；选中的台词光标 activeUid 绝不随滚动移动。
+    scheduleReadingStateReport(420)
   })
 }
 
@@ -431,6 +481,7 @@ function selectLine(line: LineData, e: MouseEvent) {
     rangeEndUid.value = line.line_uid
     activeUid.value = anchor.line_uid
     fontPanel.value = null
+    scheduleReadingStateReport(0)
     return
   }
   activeUid.value = line.line_uid
@@ -438,14 +489,15 @@ function selectLine(line: LineData, e: MouseEvent) {
   rangeStartUid.value = line.line_uid
   rangeEndUid.value = line.line_uid
   detachedSelection.value = null
-  saveProgress(line.line_uid)
   fontPanel.value = null
+  scheduleReadingStateReport(0)
 }
 
 function cancelRange() { rangeStartUid.value = ''; rangeEndUid.value = '' }
-function cancelSelection() {
+function cancelSelection(report = true) {
   rangeStartUid.value = ''; rangeEndUid.value = ''; detachedSelection.value = null
   selectionAnchorUid.value = ''; activeUid.value = ''; readerMenu.value = null
+  if (report) scheduleReadingStateReport(0)
 }
 
 function setBoxRect(x: number, y: number) {
@@ -527,6 +579,7 @@ function onBoxUp() {
     suppressClickTimer = window.setTimeout(() => { suppressNextClick = false }, 100)
   }
   boxStart = null
+  scheduleReadingStateReport(0)
 }
 
 function startBoxPotential(e: MouseEvent) {
@@ -805,8 +858,7 @@ async function jumpToUid(uid: string) {
   flash(uid)
   // 定位跳转直接落到目标句（长距离平滑滚动既慢又可能被误认为没跳）。
   scrollToUid(uid, false)
-  lastScrollProgressUid = ''
-  saveProgress(uid)
+  scheduleReadingStateReport(120)
 }
 
 async function goToChapterTop() {
@@ -820,6 +872,7 @@ async function goToChapterTop() {
   await loadLines(undefined, true, true)
   if (scrollEl.value) scrollEl.value.scrollTop = 0
   readerMenu.value = null
+  scheduleReadingStateReport(120)
 }
 
 async function goToChapterEnd() {
@@ -833,7 +886,7 @@ async function goToChapterEnd() {
   await loadLines(targetUid, true)
   await nextTick()
   const lastUid = targetUid || lines.value[lines.value.length - 1]?.line_uid
-  if (lastUid) { scrollToUid(lastUid, false); saveProgress(lastUid) }
+  if (lastUid) { scrollToUid(lastUid, false); scheduleReadingStateReport(120) }
   else if (scrollEl.value) scrollEl.value.scrollTop = scrollEl.value.scrollHeight
   readerMenu.value = null
 }
@@ -938,6 +991,7 @@ onMounted(() => {
   void loadLines()
   void loadMarkers()
 })
+defineExpose({ measureReadingState })
 onBeforeUnmount(() => {
   loadSeq++
   window.removeEventListener('keydown', onKey)
@@ -947,8 +1001,11 @@ onBeforeUnmount(() => {
   window.removeEventListener('mouseup', onBoxUp)
   if (marqueeRaf) cancelAnimationFrame(marqueeRaf)
   if (suppressClickTimer) window.clearTimeout(suppressClickTimer)
-  if (saveTimer) window.clearTimeout(saveTimer)
-  if (pendingSaveUid) persistNow(pendingSaveUid)
+  if (stateReportTimer) {
+    window.clearTimeout(stateReportTimer)
+    stateReportTimer = undefined
+    emitCurrentReadingState()
+  }
   if (searchTimer) window.clearTimeout(searchTimer)
   if (flashTimer) window.clearTimeout(flashTimer)
   if (raf) cancelAnimationFrame(raf)

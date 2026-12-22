@@ -177,6 +177,43 @@ class WorkStoreTests(unittest.TestCase):
         progress = self.client.get("/api/reading/latest").json()["progress"]
         self.assertEqual((progress["game_id"], progress["line_uid"], progress["scene_id"]), ("g1", "L3_aaaaaa", "s2"))
 
+    def test_reader_state_roundtrip_and_line_validation(self):
+        r = self.client.get("/api/reading/state/latest")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(r.json()["state"])
+
+        payload = {
+            "game_id": "g1", "chapter_id": "s1", "scroll_line_uid": "L2_aaaaaa",
+            "scroll_line_ratio": 0.325, "scroll_top": 123.5, "cursor_line_uid": "L1_aaaaaa",
+        }
+        r = self.client.put("/api/reading/state", json=payload)
+        self.assertEqual(r.status_code, 200, r.text)
+        state = self.client.get("/api/reading/state/latest").json()["state"]
+        self.assertEqual((state["game_id"], state["chapter_id"], state["scroll_line_uid"], state["cursor_line_uid"]),
+                         ("g1", "s1", "L2_aaaaaa", "L1_aaaaaa"))
+        self.assertEqual(state["scroll_line_ratio"], 0.325)
+        self.assertEqual(state["scroll_top"], 123.5)
+
+        r = self.client.put("/api/reading/state", json={**payload, "cursor_line_uid": "L3_aaaaaa"})
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertEqual(self.client.get("/api/reading/state/latest").json()["state"]["cursor_line_uid"], "L1_aaaaaa")
+
+        r = self.client.put("/api/reading/state", json={
+            "game_id": "g1", "chapter_id": "s2", "scroll_line_uid": "L3_aaaaaa",
+            "scroll_line_ratio": 0.9, "scroll_top": 12, "cursor_line_uid": None,
+        })
+        self.assertEqual(r.status_code, 200, r.text)
+        state = self.client.get("/api/reading/state/latest").json()["state"]
+        self.assertEqual((state["chapter_id"], state["scroll_line_uid"], state["cursor_line_uid"]), ("s2", "L3_aaaaaa", None))
+        self.assertEqual(self.client.get("/api/games/g1/progress").json()["progress"]["line_uid"], "L3_aaaaaa")
+
+        r = self.client.put("/api/reading/state", json={
+            "game_id": "g1", "chapter_id": None, "scroll_line_uid": None,
+            "scroll_line_ratio": 0.5, "scroll_top": None, "cursor_line_uid": None,
+        })
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(self.client.get("/api/reading/state/latest").json()["state"]["chapter_id"])
+
     def _snapshot(self, client: TestClient) -> dict:
         calls = {
             "health": ("get", "/api/health", None),

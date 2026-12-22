@@ -209,6 +209,17 @@ CREATE TABLE IF NOT EXISTS chapter_progress (
     PRIMARY KEY (game_id, scene_id)
 );
 
+CREATE TABLE IF NOT EXISTS reader_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    game_id TEXT NOT NULL,
+    chapter_id TEXT,
+    scroll_line_uid TEXT,
+    scroll_line_ratio REAL NOT NULL DEFAULT 0.5,
+    scroll_top REAL,
+    cursor_line_uid TEXT,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS custom_scenes (
     id TEXT PRIMARY KEY,
     game_id TEXT NOT NULL,

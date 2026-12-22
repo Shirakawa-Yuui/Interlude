@@ -262,6 +262,26 @@ async function createWindow() {
   ))
   contents.on('will-attach-webview', (event) => event.preventDefault())
   mainWindow.on('closed', () => { mainWindow = null })
+  let allowClose = false
+  let closeFlushInFlight = false
+  mainWindow.on('close', (event) => {
+    if (shuttingDown || allowClose) return
+    event.preventDefault()
+    if (closeFlushInFlight) return
+    closeFlushInFlight = true
+    const finish = () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        allowClose = true
+        mainWindow.close()
+      }
+    }
+    const timer = setTimeout(() => { dbgProfile('close flush timeout'); finish() }, 500)
+    Promise.resolve()
+      .then(() => contents.executeJavaScript('window.__mujianFlushReadingState ? window.__mujianFlushReadingState() : true', true))
+      .then(() => dbgProfile('close flush done'))
+      .catch((e) => dbgProfile('close flush failed: ' + (e && e.message || e)))
+      .finally(() => { clearTimeout(timer); finish() })
+  })
   dbgProfile('loadURL start')
   try { await mainWindow.loadURL(baseUrl); dbgProfile('loadURL resolved') } catch (e) {
     closeLoadingWindow()

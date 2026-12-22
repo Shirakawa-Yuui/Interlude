@@ -97,6 +97,16 @@ export interface Progress {
   scene_name?: string
 }
 
+export interface ReadingSnapshot {
+  game_id: string
+  chapter_id: string | null
+  scroll_line_uid: string | null
+  scroll_line_ratio: number
+  scroll_top: number | null
+  cursor_line_uid: string | null
+  updated_at?: string
+}
+
 export interface TopSpeaker {
   id?: string
   character_id?: string
