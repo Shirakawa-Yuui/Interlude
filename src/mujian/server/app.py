@@ -40,6 +40,7 @@ from .cleaning import (
     run_cleaning,
     update_cleaning_pack,
 )
+from .game_catalog import refresh_game_catalog, refresh_stale_game_catalogs, seed_game_catalog_from_manifests
 from .db import connect, init_db, utcnow
 from .importer import (
     fallback_for_line,
@@ -229,8 +230,20 @@ def create_app(
     library_root.mkdir(parents=True, exist_ok=True)
     config_root.mkdir(parents=True, exist_ok=True)
     init_db(db_file)
+    catalog_seed_error = ""
+    try:
+        seed_conn = connect(db_file)
+        try:
+            seed_game_catalog_from_manifests(seed_conn)
+            seed_conn.commit()
+        finally:
+            seed_conn.close()
+    except Exception as exc:
+        catalog_seed_error = str(exc)
 
     startup_info: Dict[str, Any] = {"import": None, "errors": [], "phase": "pending", "deferred": False, "started_at": None, "finished_at": None}
+    if catalog_seed_error:
+        startup_info["errors"].append("catalog seed: " + catalog_seed_error)
 
     def run_startup_work() -> None:
         """导入缓存校验与启动维护。可同步执行，也可在服务开始响应后放到后台。"""
@@ -268,6 +281,7 @@ def create_app(
                 try:
                     startup_info["removed_overlapping_scenes"] = cleanup_overlapping_scenes(mconn)
                     startup_info["recolored_characters"] = assign_all_default_colors(mconn)
+                    startup_info["catalog_refreshed"] = refresh_stale_game_catalogs(mconn)
                     mconn.commit()
                 finally:
                     mconn.close()
@@ -327,7 +341,7 @@ def create_app(
     @app.get("/api/health")
     def health(conn=Depends(get_conn)):
         games = int(conn.execute("SELECT COUNT(*) FROM games").fetchone()[0])
-        lines = int(conn.execute("SELECT COUNT(*) FROM lines").fetchone()[0])
+        lines = int(conn.execute("SELECT COALESCE(SUM(line_count),0) FROM game_catalog").fetchone()[0])
         meta = conn.execute("SELECT value FROM meta WHERE key='last_rebind_report'").fetchone()
         return {
             "status": "ok",
@@ -854,6 +868,7 @@ def create_app(
         rebuild_fts_for_game(conn, game_id)
         rebuild_preaggregates(conn, game_id)
         _update_character_counts(conn, game_id)
+        refresh_game_catalog(conn, game_id)
 
     @app.patch("/api/lines/{line_uid}/review")
     def review_patch(line_uid: str, payload: Dict[str, Any] = Body(...), conn=Depends(get_conn)):

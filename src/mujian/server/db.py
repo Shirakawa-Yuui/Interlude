@@ -27,6 +27,16 @@ CREATE TABLE IF NOT EXISTS games (
     manifest_json TEXT
 );
 
+CREATE TABLE IF NOT EXISTS game_catalog (
+    game_id TEXT PRIMARY KEY,
+    line_count INTEGER NOT NULL DEFAULT 0,
+    char_count INTEGER NOT NULL DEFAULT 0,
+    chapter_count INTEGER NOT NULL DEFAULT 0,
+    character_count INTEGER NOT NULL DEFAULT 0,
+    exact INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS routes (
     id TEXT PRIMARY KEY,
     game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,

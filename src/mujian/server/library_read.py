@@ -19,26 +19,13 @@ def library_tree(conn: sqlite3.Connection) -> Dict[str, Any]:
     """一次性返回书架所需的轻量作品摘要（不包含章节、角色、书签等大对象）。"""
     rows = conn.execute(
         """
-        WITH line_stats AS (
-            SELECT game_id, COUNT(*) AS line_count, COALESCE(SUM(char_count), 0) AS char_count
-            FROM lines GROUP BY game_id
-        ),
-        scene_stats AS (
-            SELECT game_id, COUNT(*) AS chapter_count FROM scenes GROUP BY game_id
-        ),
-        char_stats AS (
-            SELECT game_id, COUNT(*) AS character_count
-            FROM characters WHERE is_builtin=0 AND line_count>0 GROUP BY game_id
-        )
         SELECT g.id, g.display_name, g.developer, g.protagonist_name, g.is_pinned, g.created_at, g.updated_at,
-               COALESCE(ls.line_count, 0) AS line_count,
-               COALESCE(ls.char_count, 0) AS char_count,
-               COALESCE(ss.chapter_count, 0) AS chapter_count,
-               COALESCE(cs.character_count, 0) AS character_count
+               COALESCE(c.line_count, 0) AS line_count,
+               COALESCE(c.char_count, 0) AS char_count,
+               COALESCE(c.chapter_count, 0) AS chapter_count,
+               COALESCE(c.character_count, 0) AS character_count
         FROM games g
-        LEFT JOIN line_stats ls ON ls.game_id=g.id
-        LEFT JOIN scene_stats ss ON ss.game_id=g.id
-        LEFT JOIN char_stats cs ON cs.game_id=g.id
+        LEFT JOIN game_catalog c ON c.game_id=g.id
         ORDER BY g.updated_at DESC, g.id
         """
     ).fetchall()
@@ -74,6 +61,10 @@ def _scene_bounds_bulk(conn: sqlite3.Connection, game_ids: Sequence[str]) -> Dic
             f"SELECT * FROM custom_scenes WHERE game_id IN ({marks}) ORDER BY pinned DESC, updated_at DESC", list(game_ids)
         ).fetchall()
     ]
+    if not custom:
+        return out
+    active_game_ids = sorted({str(sc.get("game_id")) for sc in custom})
+    marks = ",".join("?" for _ in active_game_ids)
     needed = set()
     for sc in custom:
         needed.add(sc["start_line_uid"])
@@ -91,21 +82,21 @@ def _scene_bounds_bulk(conn: sqlite3.Connection, game_ids: Sequence[str]) -> Dic
     max_scene = {
         r["scene_id"]: int(r["m"])
         for r in conn.execute(
-            f"SELECT scene_id, MAX(gidx) AS m FROM lines WHERE game_id IN ({marks}) GROUP BY scene_id", list(game_ids)
+            f"SELECT scene_id, MAX(gidx) AS m FROM lines WHERE game_id IN ({marks}) GROUP BY scene_id", list(active_game_ids)
         ).fetchall()
         if r["m"] is not None
     }
     max_game = {
         r["game_id"]: int(r["m"])
         for r in conn.execute(
-            f"SELECT game_id, MAX(gidx) AS m FROM lines WHERE game_id IN ({marks}) GROUP BY game_id", list(game_ids)
+            f"SELECT game_id, MAX(gidx) AS m FROM lines WHERE game_id IN ({marks}) GROUP BY game_id", list(active_game_ids)
         ).fetchall()
         if r["m"] is not None
     }
     total_game = {
         r["game_id"]: int(r["n"])
         for r in conn.execute(
-            f"SELECT game_id, COUNT(*) AS n FROM lines WHERE game_id IN ({marks}) GROUP BY game_id", list(game_ids)
+            f"SELECT game_id, COUNT(*) AS n FROM lines WHERE game_id IN ({marks}) GROUP BY game_id", list(active_game_ids)
         ).fetchall()
     }
     for sc in custom:

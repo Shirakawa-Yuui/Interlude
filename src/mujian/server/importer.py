@@ -12,27 +12,23 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from .analytics import rebuild_preaggregates
 from .character_meta import assign_default_colors
 from .db import utcnow
+from .game_catalog import refresh_game_catalog
 from ..normalization import count_chars, count_sentences
 
-IMPORT_CACHE_VERSION = "interlude-import-v1"
+IMPORT_CACHE_VERSION = "interlude-import-stat-v1"
 
 
 def package_import_signature(package_dir: Path) -> str:
-    """只对导入真正读取的文件做内容指纹；文件未变时启动无需重新导入。"""
+    """用文件大小与修改时间做轻量指纹；启动时不读取巨大的 textpack 正文。"""
     digest = hashlib.sha256(IMPORT_CACHE_VERSION.encode("utf-8"))
     for name in ("manifest.json", "characters.json", "scenes.json", "textpack.jsonl"):
         file = package_dir / name
-        digest.update(b"\0" + name.encode("utf-8") + b"\0")
-        if file.is_file():
-            with file.open("rb") as fh:
-                while True:
-                    chunk = fh.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-        else:
-            digest.update(b"<missing>")
-    return digest.hexdigest()
+        try:
+            st = file.stat()
+            digest.update(f"\0{name}\0{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
+        except OSError:
+            digest.update(f"\0{name}\0<missing>".encode("utf-8"))
+    return IMPORT_CACHE_VERSION + ":" + digest.hexdigest()
 
 
 def _stamp_key(game_id: str) -> str:
@@ -482,6 +478,7 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
     )
     rebind = rebind_user_anchors(conn, game_id)
     mark_package_imported(conn, p, game_id)
+    refresh_game_catalog(conn, game_id)
     return {
         "game_id": game_id,
         "display_name": display_name,
@@ -513,8 +510,8 @@ def import_all_packages(conn: sqlite3.Connection, dist_dir: Path | str) -> Dict[
                 if stored == signature:
                     skipped.append(gid)
                     continue
-                if stored is None:
-                    # 升级自未缓存版本：旧版启动时总会全量重导，库里已有该作品说明 DB 已是最新，直接采纳缓存。
+                if stored is None or not stored.startswith(IMPORT_CACHE_VERSION + ":"):
+                    # 升级自旧缓存格式/无缓存：库里已有该作品说明 DB 已是最新，直接采纳轻量缓存。
                     row = conn.execute("SELECT 1 FROM games WHERE id=?", (gid,)).fetchone()
                     line_count = conn.execute("SELECT COUNT(*) FROM lines WHERE game_id=?", (gid,)).fetchone()[0] if row else 0
                     if row and line_count > 0:

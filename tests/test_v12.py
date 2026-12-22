@@ -25,14 +25,14 @@ from mujian.server.app import create_app
 class V12Tests(unittest.TestCase):
     def test_single_release_version_and_naming(self):
         info = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))
-        self.assertEqual(info["version"], "1.0.6")
+        self.assertEqual(info["version"], "1.0.7")
         self.assertEqual(info["name"], "幕间")
         self.assertEqual(info["name_en"], "Interlude")
         self.assertEqual(mujian.__version__, info["version"])
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.0.6"', pyproject)
+        self.assertIn('version = "1.0.7"', pyproject)
         reader_pkg = json.loads((ROOT / "desktop" / "reader" / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(reader_pkg["version"], "1.0.6")
+        self.assertEqual(reader_pkg["version"], "1.0.7")
         self.assertEqual(reader_pkg["productName"], "幕间")
         self.assertNotIn("幕间阅读器", (ROOT / "desktop" / "reader" / "main.cjs").read_text(encoding="utf-8"))
         self.assertNotIn("幕间 · 阅读器", (ROOT / "frontend" / "src" / "router.ts").read_text(encoding="utf-8"))
@@ -45,7 +45,7 @@ class V12Tests(unittest.TestCase):
             client = TestClient(app)
             health = client.get("/api/health")
             self.assertEqual(health.status_code, 200)
-            self.assertEqual(health.json()["version"], "1.0.6")
+            self.assertEqual(health.json()["version"], "1.0.7")
 
     def test_brand_icon_has_expected_sizes(self):
         from PIL import Image
@@ -219,12 +219,12 @@ class V12Tests(unittest.TestCase):
             out = base / "releases"
             subprocess.run([sys.executable, "-X", "utf8", str(script), "--app-dir", str(app), "--project-root", str(project), "--output-root", str(out)], check=True, capture_output=True)
             channel = out / "stable"
-            version = channel / "1.0.6"
+            version = channel / "1.0.7"
             latest = json.loads((channel / "latest.json").read_text(encoding="utf-8"))
             version_manifest = json.loads((version / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(latest, version_manifest)
             self.assertEqual(latest["name"], "Interlude")
-            self.assertEqual(latest["version"], "1.0.6")
+            self.assertEqual(latest["version"], "1.0.7")
             self.assertEqual(latest["channel"], "stable")
             self.assertEqual(set(latest["components"]), {"shell", "web", "templates", "backend"})
             self.assertEqual(latest["components"]["web"]["target"], "resources/web")
@@ -241,19 +241,19 @@ class V12Tests(unittest.TestCase):
                 self.assertIn("Interlude-win32-x64/resources/web/index.html", names)
                 self.assertIn("Interlude-win32-x64/resources/components.json", names)
                 local = json.loads(zf.read("Interlude-win32-x64/resources/components.json"))
-                self.assertEqual(local["version"], "1.0.6")
+                self.assertEqual(local["version"], "1.0.7")
                 self.assertEqual(set(local["components"]), {"shell", "web", "templates", "backend"})
             self.assertEqual(hashlib.sha256(full.read_bytes()).hexdigest(), latest["full"]["sha256"])
-            gh_dir = base / "github-release" / "v1.0.6"
+            gh_dir = base / "github-release" / "v1.0.7"
             gh_manifest = json.loads((gh_dir / "latest.json").read_text(encoding="utf-8"))
             self.assertEqual(gh_manifest["github"]["repository"], "Shirakawa-Yuui/Interlude")
-            self.assertEqual(gh_manifest["github"]["tag"], "v1.0.6")
+            self.assertEqual(gh_manifest["github"]["tag"], "v1.0.7")
             self.assertEqual(
                 gh_manifest["github"]["check_url"],
                 "https://github.com/Shirakawa-Yuui/Interlude/releases/latest/download/latest.json",
             )
             for meta in list(gh_manifest["components"].values()) + [gh_manifest["full"]]:
-                self.assertTrue(meta["url"].startswith("https://github.com/Shirakawa-Yuui/Interlude/releases/download/v1.0.6/"))
+                self.assertTrue(meta["url"].startswith("https://github.com/Shirakawa-Yuui/Interlude/releases/download/v1.0.7/"))
                 self.assertTrue((gh_dir / meta["url"].rsplit("/", 1)[-1]).is_file())
 
 

@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 from ..package_validator import PackageValidationError, validate_package_dir
 from .analytics import rebuild_preaggregates
 from .db import utcnow
+from .game_catalog import refresh_game_catalog
 from .importer import (
     import_textpack,
     mark_package_imported,
@@ -215,6 +216,7 @@ def delete_game(
     for table in ("bookmarks", "custom_scenes", "reading_progress", "chapter_progress", "line_overrides", "character_aliases", "routes", "scenes", "lines"):
         conn.execute(f"DELETE FROM {table} WHERE game_id=?", (gid,))
     conn.execute("DELETE FROM games WHERE id=?", (gid,))
+    conn.execute("DELETE FROM game_catalog WHERE game_id=?", (gid,))
     lib = Path(library_dir).resolve()
     copy_dir = lib / gid
     package_deleted = False
@@ -382,4 +384,5 @@ def delete_chapter(conn: sqlite3.Connection, library_dir: Path | str, config_dir
         mark_package_imported(conn, pkg, gid)
     except Exception:
         pass
+    refresh_game_catalog(conn, gid)
     return {"game_id": gid, "chapter_id": chapter_id, "removed_lines": removed, "remaining_lines": len(kept_lines), "remaining_chapters": len(kept_scenes)}
