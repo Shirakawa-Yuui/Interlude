@@ -67,9 +67,6 @@ npm start --prefix desktop/reader
 - **`.sct` 标准文本包**：ZIP 单文件，内含 `manifest.json`、`characters.json`、`scenes.json`、`textpack.jsonl`、`report.html` 等。
 - 清洗包基础模板在 `assets/templates/cleaning-pack-base/`，其中 `make_scc.ps1` 可以把规则 JSON 打成 `.scc`。
 
-## 用户数据
-
-作品库、设置与阅读记录仅保存在本机，不会上传。
 
 ## 开源协议
 
