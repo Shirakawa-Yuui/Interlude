@@ -346,9 +346,27 @@ async function reloadAll(preferGameId?: string, forceChapterReload = false): Pro
     bootError.value = ''
   } catch (e) { bootError.value = errorMessage(e); v3Toast(bootError.value, 'error') }
 }
+async function resumeLastReading(): Promise<void> {
+  // 启动时只有“上次作品”记录；再向服务端取该作品最近一次阅读点，恢复到对应章节。
+  const gid = selectedGameId.value
+  if (!gid || selectedChapterId.value || activeSceneId.value) return
+  try {
+    const res = await api.get<{ progress?: { scene_id?: string | null } | null }>(`/api/games/${gid}/progress`)
+    const sceneId = res.progress?.scene_id
+    if (!sceneId) return
+    const chapters = chaptersByGame.value[gid] || []
+    if (!chapters.some((ch) => ch.id === sceneId)) return
+    selectedChapterId.value = sceneId
+    selectedCharacterId.value = null
+    readerNonce.value++
+  } catch { /* 没有进度或接口失败时保持作品总览 */ }
+}
 async function boot(preferred?: string) {
   booting.value = true; bootError.value = ''
-  try { await reloadAll(preferred) }
+  try {
+    await reloadAll(preferred)
+    await resumeLastReading()
+  }
   catch (e) { bootError.value = errorMessage(e) }
   finally { booting.value = false }
 }

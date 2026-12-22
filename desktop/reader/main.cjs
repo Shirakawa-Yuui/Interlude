@@ -27,8 +27,21 @@ process.on('uncaughtException', (e) => dbg('uncaughtException: ' + (e && e.stack
 process.on('unhandledRejection', (e) => dbg('unhandledRejection: ' + (e && e.stack || e)))
 process.on('exit', (code) => dbg('process exit ' + code))
 app.on('will-quit', () => dbg('will-quit'))
+const hasSingleInstanceLock = app.requestSingleInstanceLock()
+if (!hasSingleInstanceLock) {
+  dbg('another instance is running; quitting')
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
+      mainWindow.focus()
+    }
+  })
+}
 
-if (app.isPackaged) {
+if (app.isPackaged && hasSingleInstanceLock) {
   try { migratePortableData(path.dirname(process.execPath), dbg) } catch (e) { dbg('migratePortableData error: ' + (e && e.stack || e)) }
   try {
     const migrated = migrateReaderData(path.dirname(process.execPath), dbg)
@@ -200,6 +213,7 @@ async function createWindow() {
 
 app.whenReady().then(async () => {
   dbg('app ready')
+  if (!hasSingleInstanceLock) return
   if (readerDataMigrationError) {
     dialog.showErrorBox('数据迁移失败', `无法将旧数据迁移到 InterludeData\\reader-data：\n${readerDataMigrationError}\n\n原数据未被删除，请检查文件占用或权限后重试。`)
     app.quit()

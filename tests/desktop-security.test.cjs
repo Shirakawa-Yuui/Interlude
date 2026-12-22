@@ -36,5 +36,7 @@ assert.equal(isAllowedPermission('clipboard-sanitized-write', '', base), false)
 const mainSource = fs.readFileSync(path.join(__dirname, '..', 'desktop', 'reader', 'main.cjs'), 'utf8')
 assert.match(mainSource, /TMP: runTemp, TEMP: runTemp, TMPDIR: runTemp/)
 assert.match(mainSource, /function cleanupBackendTemp\(\)/)
+assert.match(mainSource, /requestSingleInstanceLock\(\)/)
+assert.match(mainSource, /if \(!hasSingleInstanceLock\) return/)
 
 console.log('desktop security tests: OK')
