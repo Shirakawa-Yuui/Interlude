@@ -2,5 +2,11 @@
   "name": "幕间",
   "name_en": "Interlude",
   "version": "1.0.0",
-  "channel": "stable"
+  "channel": "stable",
+  "update": {
+    "provider": "github",
+    "repository": "Shirakawa-Yuui/Interlude",
+    "tag_prefix": "v",
+    "manifest_asset": "latest.json"
+  }
 }

@@ -121,6 +121,44 @@ def main() -> int:
     (version_dir / "manifest.json").write_text(manifest_text, encoding="utf-8")
     (channel_dir / "latest.json").write_text(manifest_text, encoding="utf-8")
     print(f"manifest: {channel_dir / 'latest.json'}")
+
+    update = info.get("update") if isinstance(info.get("update"), dict) else {}
+    if update.get("provider") == "github" and update.get("repository"):
+        repository = str(update["repository"]).strip("/")
+        tag_prefix = str(update.get("tag_prefix") or "v")
+        tag = f"{tag_prefix}{version}"
+        manifest_asset = str(update.get("manifest_asset") or "latest.json")
+        github_dir = output_root.parent / "github-release" / tag
+        if github_dir.exists():
+            shutil.rmtree(github_dir)
+        github_dir.mkdir(parents=True, exist_ok=True)
+        github_components: dict[str, dict] = {}
+        for name, meta in components_meta.items():
+            asset_name = f"{name}-{version}-win-x64.zip"
+            shutil.copy2(version_dir / "components" / asset_name, github_dir / asset_name)
+            github_components[name] = {
+                **meta,
+                "url": f"https://github.com/{repository}/releases/download/{tag}/{asset_name}",
+            }
+        shutil.copy2(full_zip, github_dir / full_name)
+        github_manifest = {
+            **manifest,
+            "components": github_components,
+            "full": {
+                **manifest["full"],
+                "url": f"https://github.com/{repository}/releases/download/{tag}/{full_name}",
+            },
+            "github": {
+                "repository": repository,
+                "tag": tag,
+                "manifest_asset": manifest_asset,
+                "check_url": f"https://github.com/{repository}/releases/latest/download/{manifest_asset}",
+            },
+        }
+        (github_dir / manifest_asset).write_text(
+            json.dumps(github_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        print(f"github release assets: {github_dir}")
     return 0
 
 

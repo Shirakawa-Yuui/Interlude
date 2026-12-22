@@ -28,20 +28,13 @@ npm ci --prefix desktop/reader
 npm run build --prefix frontend
 ```
 
-启动本地服务：
-
-```powershell
-$env:PYTHONPATH = "$PWD\src"
-python -X utf8 -m mujian.reader_server --host 127.0.0.1 --port 8765
-```
-
-浏览器打开 `http://127.0.0.1:8765`。源码运行时的数据位于 `data/`（该目录不进入版本库）。
-
-也可以启动 Electron 开发窗口：
+启动开发窗口（唯一开发入口，Electron 会自动拉起本地后端服务，无需单独启动服务器）：
 
 ```powershell
 npm start --prefix desktop/reader
 ```
+
+源码运行时的数据位于 `data/`（该目录不进入版本库）。
 
 ## 打包
 
@@ -65,6 +58,33 @@ release/reader/Interlude-win32-x64/
 `release/reader/releases/stable/` 保存完整 ZIP、组件 ZIP 与 `latest.json` 清单。当前版本只生成供下个版本更新器使用的结构，客户端更新器尚未接入。
 
 离线重建 Electron 时，可以设置 `ELECTRON_ZIP_DIR` 指向本地 `electron-v33.4.11-win32-x64.zip` 缓存目录。
+
+## 发布与更新流程（GitHub Releases）
+
+更新源设在本仓库的 GitHub Releases：
+
+```text
+https://github.com/Shirakawa-Yuui/Interlude/releases/latest/download/latest.json
+```
+
+`version.json` 里的 `update` 配置记录了 provider、repository、tag 前缀与清单资产名。打包时会生成 `release/reader/github-release/v<version>/`，里面是适合直接上传到 GitHub Release 的平铺资产：
+
+- `latest.json`：清单中的组件与完整包 URL 已改写为 GitHub Release 绝对地址
+- `web-<version>-win-x64.zip`
+- `shell-<version>-win-x64.zip`
+- `templates-<version>-win-x64.zip`
+- `backend-<version>-win-x64.zip`
+- `Interlude-<version>-win-x64-full.zip`
+
+发布步骤：
+
+1. 修改 `version.json` 的 `version`。
+2. 提交并推送。
+3. 推送与版本一致的 tag，例如 `v1.0.1`。
+4. GitHub Actions 的 `Release Interlude` 工作流会在 `windows-latest` 上构建，并调用 `gh release create` 把上述资产上传到本仓库的 GitHub Release；`latest.json` 同时作为 Release 资产上传。
+5. Release 必须作为正常正式版发布（不能是 draft / pre-release），`releases/latest/download/latest.json` 才会指向它。
+
+GitHub Actions 工作流位于 `.github/workflows/release.yml`。私有仓库阶段的 Release 资产需要登录才能读取；更新器要匿名检查更新，需要在验证完成后将本仓库公开（当前仓库仍为 Private）。
 
 ## 文件格式
 
@@ -95,4 +115,4 @@ $env:PYTHONPATH = "$PWD\src"
 python -X utf8 -m unittest discover -s tests -q
 ```
 
-部分样例测试可通过 `MUJIAN_SAMPLE_DIR` 指定外部脏文本目录；没有样例时会自动跳过，仓库不附带样例作品文本。
+仓库不附带样例作品文本；样例相关的历史测试不在本仓库。

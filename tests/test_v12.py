@@ -140,6 +140,17 @@ class V12Tests(unittest.TestCase):
                 self.assertEqual(local["version"], "1.0.0")
                 self.assertEqual(set(local["components"]), {"shell", "web", "templates", "backend"})
             self.assertEqual(hashlib.sha256(full.read_bytes()).hexdigest(), latest["full"]["sha256"])
+            gh_dir = base / "github-release" / "v1.0.0"
+            gh_manifest = json.loads((gh_dir / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(gh_manifest["github"]["repository"], "Shirakawa-Yuui/Interlude")
+            self.assertEqual(gh_manifest["github"]["tag"], "v1.0.0")
+            self.assertEqual(
+                gh_manifest["github"]["check_url"],
+                "https://github.com/Shirakawa-Yuui/Interlude/releases/latest/download/latest.json",
+            )
+            for meta in list(gh_manifest["components"].values()) + [gh_manifest["full"]]:
+                self.assertTrue(meta["url"].startswith("https://github.com/Shirakawa-Yuui/Interlude/releases/download/v1.0.0/"))
+                self.assertTrue((gh_dir / meta["url"].rsplit("/", 1)[-1]).is_file())
 
 
 if __name__ == "__main__":
