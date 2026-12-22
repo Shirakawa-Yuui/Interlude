@@ -9,6 +9,7 @@ const { createUpdateService } = require('./updater-core.cjs')
 const { isTrustedAppUrl, isAllowedExternalUrl, isAllowedPermission } = require('./security.cjs')
 
 let backend = null
+let backendTempDir = ''
 let mainWindow = null
 let baseUrl = ''
 let backendLog = []
@@ -92,6 +93,12 @@ function waitForHealth(url, timeoutMs = 180000) {
     tick()
   })
 }
+function cleanupBackendTemp() {
+  const dir = backendTempDir
+  backendTempDir = ''
+  if (!dir) return
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }) } catch {}
+}
 function startBackend(port, dataDir) {
   const devRoot = path.resolve(__dirname, '..', '..')
   const packaged = app.isPackaged
@@ -104,10 +111,16 @@ function startBackend(port, dataDir) {
     }
     cmd = backendExe
     cwd = path.dirname(backendExe)
+    // PyInstaller --onefile 会在 TEMP 下解压 _MEI* 运行目录。为本次后端单独建一个
+    // 会话临时目录，退出时 taskkill 后整体清理，避免每次启动残留约 27MB。
+    const runTemp = path.join(exeDir, 'InterludeData', 'tmp', `backend-${process.pid}-${Date.now()}`)
+    fs.mkdirSync(runTemp, { recursive: true })
+    backendTempDir = runTemp
     env = {
       ...process.env,
       MUJIAN_WEB_DIR: path.join(process.resourcesPath, 'web'),
       MUJIAN_TEMPLATES_DIR: path.join(process.resourcesPath, 'templates', 'cleaning-pack-base'),
+      TMP: runTemp, TEMP: runTemp, TMPDIR: runTemp,
     }
   } else {
     cmd = process.env.MUJIAN_PYTHON || 'python'
@@ -124,6 +137,7 @@ function startBackend(port, dataDir) {
   backend.stderr.on('data', log)
   backend.on('exit', (code) => {
     backend = null
+    cleanupBackendTemp()
     if (!shuttingDown && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('mujian-backend-exit', { code, log: backendLog.slice(-8).join('') })
     }
@@ -142,6 +156,7 @@ function stopBackend() {
     } catch {}
     backend = null
   }
+  cleanupBackendTemp()
 }
 
 async function createWindow() {

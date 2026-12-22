@@ -17,6 +17,7 @@ from .characters import BUILTIN_CHARACTERS, character_id_for, color_for
 from .detection import LayoutDetection, detect_layout
 from .encoding_resolver import EncodingResolutionError, detect_bytes, resolve_file_encoding
 from .engine import SourceDocument, parse_documents
+from .package_files import read_jsonl as read_jsonl_file, write_jsonl as write_jsonl_file
 from .profiles import Profile, ProfileError, discover_profiles, load_profile
 from .reports import write_report
 
@@ -306,9 +307,7 @@ def _write_json(path: Path, obj: Any) -> None:
 
 
 def _write_jsonl(path: Path, records: Iterable[Dict[str, Any]]) -> None:
-    with path.open("w", encoding="utf-8", newline="\n") as f:
-        for rec in records:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    write_jsonl_file(path, records)
 
 
 def clean_directory(
@@ -549,9 +548,7 @@ def resolve_package_dir(path: Path | str) -> Path:
 def load_package(package_dir: Path | str) -> Tuple[Path, Dict[str, Any], List[Dict[str, Any]]]:
     p = resolve_package_dir(package_dir)
     manifest = json.loads((p / "manifest.json").read_text(encoding="utf-8"))
-    lines = [
-        json.loads(x) for x in (p / "textpack.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()
-    ]
+    lines = read_jsonl_file(p / "textpack.jsonl")
     return p, manifest, lines
 
 
@@ -590,7 +587,7 @@ def rebind_package(package_dir: Path | str) -> Dict[str, Any]:
     p, manifest, lines = load_package(package_dir)
     previous = read_uid_map(p / "line_uid_map.jsonl")
     lines, records, report = rebind_lines(lines, previous, game_id=manifest["game"]["id"])
-    _write_jsonl(p / "textpack.jsonl", lines)
+    write_jsonl_file(p / "textpack.jsonl", lines)
     write_uid_map(p / "line_uid_map.jsonl", records)
     manifest["rebind"] = report
     _write_json(p / "manifest.json", manifest)

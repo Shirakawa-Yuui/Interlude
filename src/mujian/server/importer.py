@@ -14,6 +14,7 @@ from .character_meta import assign_default_colors
 from .db import utcnow
 from .game_catalog import refresh_game_catalog
 from ..normalization import count_chars, count_sentences
+from ..package_files import compress_jsonl, read_jsonl, resolve_jsonl_path
 from .store import LibraryStore, shared_conn
 from .work_database import create_empty_work_database, is_work_database, work_database_path
 from .read_indexes import bump_game_revision
@@ -26,12 +27,21 @@ def package_import_signature(package_dir: Path) -> str:
     digest = hashlib.sha256(IMPORT_CACHE_VERSION.encode("utf-8"))
     for name in ("manifest.json", "characters.json", "scenes.json", "textpack.jsonl"):
         file = package_dir / name
+        if name == "textpack.jsonl":
+            file = resolve_jsonl_path(file) or file
         try:
             st = file.stat()
             digest.update(f"\0{name}\0{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
         except OSError:
             digest.update(f"\0{name}\0<missing>".encode("utf-8"))
     return IMPORT_CACHE_VERSION + ":" + digest.hexdigest()
+
+
+def _uses_work_database(conn: sqlite3.Connection) -> bool:
+    try:
+        return any(str(row[1]) == "shared" for row in conn.execute("PRAGMA database_list").fetchall())
+    except sqlite3.Error:
+        return False
 
 
 def _stamp_key(game_id: str) -> str:
@@ -346,9 +356,8 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
     manifest = json.loads((p / "manifest.json").read_text(encoding="utf-8"))
     characters_obj = json.loads((p / "characters.json").read_text(encoding="utf-8"))
     scenes_obj = json.loads((p / "scenes.json").read_text(encoding="utf-8"))
-    lines = [
-        json.loads(raw) for raw in (p / "textpack.jsonl").read_text(encoding="utf-8").splitlines() if raw.strip()
-    ]
+    lines = read_jsonl(p / "textpack.jsonl")
+    work_mode = _uses_work_database(conn)
     g = manifest["game"]
     game_id = str(g["id"])
     now = utcnow()
@@ -491,6 +500,10 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
            chapter_title, raw_context, anchor_status, created_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     """
+    if work_mode:
+        from .raw_context import save_context_sources
+
+        save_context_sources(conn, game_id, lines)
     for line in lines:
         conn.execute(
             insert_sql,
@@ -505,7 +518,7 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
                 int(line.get("source_line_end", 0)), 1 if line.get("needs_review") else 0,
                 json.dumps(line.get("review_reasons") or [], ensure_ascii=False),
                 json.dumps(line.get("removed_tags") or [], ensure_ascii=False), line.get("chapter_title"),
-                json.dumps(line.get("raw_context") or [], ensure_ascii=False),
+                "[]" if work_mode else json.dumps(line.get("raw_context") or [], ensure_ascii=False),
                 line.get("anchor_status") or "new", now,
             ),
         )
@@ -521,6 +534,14 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
         (game_id,),
     )
     rebind = rebind_user_anchors(conn, game_id)
+    if work_mode:
+        # 阅读器内部库使用 gzip 存储 JSONL；导出时再还原为标准明文。
+        try:
+            compress_jsonl(p / "textpack.jsonl")
+            if (p / "line_uid_map.jsonl").is_file():
+                compress_jsonl(p / "line_uid_map.jsonl")
+        except OSError:
+            pass
     mark_package_imported(conn, p, game_id)
     refresh_game_catalog(conn, game_id)
     bump_game_revision(conn, game_id)

@@ -74,6 +74,34 @@ open + validate + ATTACH。v2.1 起在共享库维护两类派生索引（工作
 `/api/overview` 只取最近 4 条收藏/场景的摘要与共享库计数，不再调用两个全量
 详情函数。
 
+## 库内存储压缩
+
+标准包 JSONL 与 `raw_context` 都包含大量可去重内容，v2 下使用以下内部格式
+（导出的 `.sct` 仍是标准明文包）：
+
+- **JSONL gzip**：库内 `textpack.jsonl` / `line_uid_map.jsonl` 存为
+  `.jsonl.gz`；`package_files.py` 提供透明读写，导入完成若处于 work 布局会
+  直接压缩，改正文/删章节/校验/导出均自动识别。导出时先解压成明文再打 zip。
+  压缩文件改变了大小/时间戳，因此压缩后会重算 `library_import_stamp`，避免
+  下次启动被误判为内容变化而重导。
+- **raw_context 规范化**：旧数据每句重复存 ±5 行窗口（约 63 MiB）。现在
+  `lines.raw_context` 在 work 布局中保持 `'[]'`，原文按作品/源文件只存一份
+  zlib 压缩的 `line_raw_context_files`（共享库，约 3 MiB）。普通台词窗口/
+  搜索响应不再携带 `raw_context`；`/api/lines/{uid}` 详情按
+  `source_line_start/end` 重建成原来的窗口（验证 81,913 句全部一致），失败时
+  仍回退到包内原文或 `raw_text`。删除章节会同步重建该作品的原文表。
+- **一次性迁移**：work-v2 启动维护用共享库 meta 标记
+  `storage_package_gzip_v1` / `storage_raw_context_v1`；首次运行完成压缩、
+  规范化与工作库 `VACUUM`，之后启动为无操作。新导入直接按新格式写入，不需要
+  重导。停止使用旧 `MUJIAN_WORK_DB=0` 时保持旧存储语义。
+
+按本机 3 部实际作品副本验证：reader-data 从 355.73 MiB 降到 141.97 MiB；
+81,913 句的 raw_context 重建全部一致。
+
+另外 Electron 启动后端时为每次运行创建 `InterludeData/tmp/backend-<pid>-*`
+作为该后端的 TEMP，退出时在结束进程树后清理整个目录，避免 PyInstaller
+`_MEI*` 每次启动残留约 27.3 MiB。旧版本留下的 `_MEI*` 目录仍需手动清理一次。
+
 ## 切换与回退
 
 实现在 `mujian/server/work_database.py`：

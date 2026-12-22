@@ -8,6 +8,7 @@ import sqlite3
 from typing import Any, Dict
 
 from ..normalization import count_chars, count_sentences
+from ..package_files import jsonl_exists, read_jsonl, write_jsonl
 from ..reports import write_report
 from .db import utcnow
 from .game_catalog import refresh_game_catalog
@@ -23,7 +24,7 @@ class TextEditError(ValueError):
 
 def _package_dir(library_root: Path | str, game_id: str) -> Path:
     p = (Path(library_root) / game_id).resolve()
-    if not (p / "manifest.json").is_file() or not (p / "textpack.jsonl").is_file():
+    if not (p / "manifest.json").is_file() or not jsonl_exists(p / "textpack.jsonl"):
         raise TextEditError("阅读器库中的标准包副本不存在，无法修改台词")
     return p
 
@@ -38,7 +39,7 @@ def _write_package_text(library_root: Path | str, game_id: str, line_uid: str, n
     """把文本写回标准包 textpack，并同步包内场景 / 角色 / 质量报告的统计。"""
     pkg = _package_dir(library_root, game_id)
     textpack_path = pkg / "textpack.jsonl"
-    lines = [json.loads(raw) for raw in textpack_path.read_text(encoding="utf-8").splitlines() if raw.strip()]
+    lines = read_jsonl(textpack_path)
     rec = next((x for x in lines if x.get("line_uid") == line_uid), None)
     if rec is None:
         raise TextEditError("标准包副本中找不到这句台词")
@@ -46,11 +47,7 @@ def _write_package_text(library_root: Path | str, game_id: str, line_uid: str, n
     rec["char_count"] = count_chars(new_text)
     rec["sentence_count"] = count_sentences(new_text)
     rec["ruby"] = []
-    tmp = textpack_path.with_name(textpack_path.name + ".tmp")
-    with tmp.open("w", encoding="utf-8", newline="\n") as f:
-        for item in lines:
-            f.write(json.dumps(item, ensure_ascii=False) + "\n")
-    tmp.replace(textpack_path)
+    write_jsonl(textpack_path, lines)
 
     scenes_path = pkg / "scenes.json"
     if scenes_path.is_file():

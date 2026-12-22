@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List
 
+from .package_files import jsonl_exists, open_jsonl_text
+
 
 STANDARD_FORMAT = "mujian.textpack"
 STANDARD_VERSION = 3
@@ -59,7 +61,8 @@ def validate_package_dir(path: Path | str, max_issues: int = 80) -> List[Dict[st
     if not root.exists() or not root.is_dir():
         return [_issue(str(root), "标准包路径不存在或不是目录")]
     for name in REQUIRED_FILES:
-        if not (root / name).is_file():
+        exists = jsonl_exists(root / name) if name in ("textpack.jsonl", "line_uid_map.jsonl") else (root / name).is_file()
+        if not exists:
             issues.append(_issue(name, "缺少标准包必需文件"))
     manifest = _load_json(root, "manifest.json", issues) if (root / "manifest.json").exists() else None
     chars_obj = _load_json(root, "characters.json", issues) if (root / "characters.json").exists() else None
@@ -108,11 +111,11 @@ def validate_package_dir(path: Path | str, max_issues: int = 80) -> List[Dict[st
                     issues.append(_issue("scenes.json", f"章节 id 重复：{sid}", field=f"scenes[{i}].id", actual=sid))
                 chapter_ids.add(sid)
     lines_path = root / "textpack.jsonl"
-    if lines_path.is_file():
+    if jsonl_exists(lines_path):
         seen_uid: set[str] = set()
         count = 0
         try:
-            with lines_path.open("r", encoding="utf-8") as f:
+            with open_jsonl_text(lines_path) as f:
                 for line_no, raw in enumerate(f, 1):
                     if not raw.strip():
                         continue
@@ -166,4 +169,3 @@ def validate_package_dir_or_raise(path: Path | str) -> None:
         first = issues[0]
         where = f"{first.get('file', '')}" + (f":{first['line']}" if first.get("line") else "") + (f" [{first['field']}]" if first.get("field") else "")
         raise PackageValidationError(f"标准包校验失败：{where}：{first['message']}（共 {len(issues)} 个错误）", issues)
-

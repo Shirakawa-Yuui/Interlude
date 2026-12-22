@@ -1,4 +1,6 @@
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
 const { isTrustedAppUrl, isAllowedExternalUrl, isAllowedPermission } = require('../desktop/reader/security.cjs')
 
 const base = 'http://127.0.0.1:45678'
@@ -30,5 +32,9 @@ assert.equal(isAllowedPermission('media', base, base), false)
 assert.equal(isAllowedPermission('clipboard-sanitized-write', 'https://evil.example/', base), false)
 assert.equal(isAllowedPermission('clipboard-sanitized-write', `${base}/`, base), true)
 assert.equal(isAllowedPermission('clipboard-sanitized-write', '', base), false)
+
+const mainSource = fs.readFileSync(path.join(__dirname, '..', 'desktop', 'reader', 'main.cjs'), 'utf8')
+assert.match(mainSource, /TMP: runTemp, TEMP: runTemp, TMPDIR: runTemp/)
+assert.match(mainSource, /function cleanupBackendTemp\(\)/)
 
 console.log('desktop security tests: OK')

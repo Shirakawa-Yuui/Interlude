@@ -134,7 +134,8 @@ def line_public(
         },
         "text": d["text"],
         "raw_text": d["raw_text"],
-        "raw_context": jload(d.get("raw_context"), []),
+        # 原始上下文不随台词列表/窗口下发；只有 /api/lines/{uid} 详情按需重建。
+        "raw_context": [],
         "ruby": jload(d.get("ruby"), []),
         "char_count": d["char_count"],
         "sentence_count": d["sentence_count"],

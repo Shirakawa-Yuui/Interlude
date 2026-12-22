@@ -95,6 +95,8 @@ from .service import (
 from .store import LibraryStore, SwitchGate
 from .text_edit import TextEditError, line_text_meta, restore_line_text, save_line_text
 from .read_indexes import bump_game_revision
+from .raw_context import load_context as load_line_raw_context
+from .storage_optimize import optimize_library_storage
 from .work_database import (
     WORK_LAYOUT,
     activate_work_databases,
@@ -384,6 +386,8 @@ def create_app(
                     # 释放共享连接上的写事务，再由工作库连接写回目录摘要。
                     mstore.commit()
                     startup_info["catalog_refreshed"] = refresh_stale_game_catalogs(mstore)
+                    mstore.commit()
+                    startup_info["storage_optimization"] = optimize_library_storage(mstore)
                     mstore.commit()
                 finally:
                     mstore.close()
@@ -956,12 +960,18 @@ def create_app(
                 "updated_at": bm["updated_at"],
             }
         line_data = fetch_line_public(conn, line_uid)
-        if line_data is not None and not line_data.get("raw_context"):
-            fallback_context = []
-            fallback_context = _safe_source_context(
-                app.state.library_root, gid, line_data.get("source_path"),
-                line_data.get("source_line_start"), line_data.get("source_line_end"),
-            )
+        if line_data is not None:
+            fallback_context = jload(row["raw_context"], [])
+            if not fallback_context:
+                fallback_context = load_line_raw_context(
+                    conn, gid, line_data.get("source_path"),
+                    line_data.get("source_line_start"), line_data.get("source_line_end"),
+                ) or []
+            if not fallback_context:
+                fallback_context = _safe_source_context(
+                    app.state.library_root, gid, line_data.get("source_path"),
+                    line_data.get("source_line_start"), line_data.get("source_line_end"),
+                )
             if not fallback_context and line_data.get("raw_text"):
                 start = int(line_data.get("source_line_start") or 0)
                 for offset, raw in enumerate(str(line_data["raw_text"]).split("\n")):

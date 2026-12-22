@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 
 from mujian.server.app import create_app
 from mujian.server.db import utcnow
+from mujian.package_files import read_jsonl, write_jsonl
 from mujian.server.store import LibraryStore, WorkDatabaseUnavailable
 from mujian.server.work_database import (
     WORK_LAYOUT,
@@ -543,11 +544,11 @@ class WorkStoreTests(unittest.TestCase):
         self.assertEqual(client2.get("/api/search?q=星光").json()["total"], 4)
         # 改标准包副本 → v2 布局下启动时仍会按缓存指纹发现变化并在工作库重导。
         pkg = self.library / "g1" / "textpack.jsonl"
-        rows = [json.loads(line) for line in pkg.read_text(encoding="utf-8").splitlines() if line.strip()]
+        rows = read_jsonl(pkg)
         for row in rows:
             if row["line_uid"] == "L3_aaaaaa":
                 row["text"] = "启动重导后的星光"
-        pkg.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in rows) + "\n", encoding="utf-8")
+        write_jsonl(pkg, rows)
         app3 = _make_app(self.base, self.data)
         self.assertEqual(app3.state.startup_info["errors"], [])
         imported = app3.state.startup_info["import"]

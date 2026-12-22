@@ -11,6 +11,7 @@ import tempfile
 from typing import Any, Dict, List, Optional
 
 from ..package_validator import PackageValidationError, validate_package_dir
+from ..package_files import decompress_jsonl, read_jsonl, write_jsonl
 from .analytics import rebuild_preaggregates
 from .db import utcnow
 from .game_catalog import refresh_game_catalog
@@ -24,6 +25,7 @@ from .containers import ContainerError, extract_zip_safely, write_directory_zip
 from .store import LibraryStore, game_conn, shared_conn
 from .work_database import create_empty_work_database, remove_work_database
 from .read_indexes import bump_game_revision
+from .raw_context import save_context_sources
 
 
 class LibraryError(ValueError):
@@ -258,6 +260,7 @@ def delete_game(
     conn.execute("DELETE FROM line_directory WHERE game_id=?", (gid,))
     conn.execute("DELETE FROM custom_scene_index WHERE game_id=?", (gid,))
     conn.execute("DELETE FROM bookmark_line_cache WHERE game_id=?", (gid,))
+    conn.execute("DELETE FROM line_raw_context_files WHERE game_id=?", (gid,))
     lib = Path(library_dir).resolve()
     copy_dir = lib / gid
     package_deleted = False
@@ -316,6 +319,9 @@ def export_standard_package(conn: sqlite3.Connection, library_dir: Path | str, g
             shutil.copytree(src, staged, ignore=shutil.ignore_patterns(
                 "work.sqlite3", "work.sqlite3-wal", "work.sqlite3-shm", "work.sqlite3-journal"
             ))
+            # 库内 JSONL 可能是 gzip；导出的 .sct 必须是标准明文包。
+            for jsonl_name in ("textpack.jsonl", "line_uid_map.jsonl"):
+                decompress_jsonl(staged / jsonl_name)
             # 显示名 / 开发商是阅读器库内的用户可见覆盖；导出时写回标准包清单。
             # 角色昵称、颜色、书签、场景、进度等个人数据不在标准包文件里，因此不会被导出。
             manifest_path = staged / "manifest.json"
@@ -377,19 +383,15 @@ def delete_chapter(source: Any, library_dir: Path | str, config_dir: Path | str,
     lines_path = pkg / "textpack.jsonl"
     kept_lines: List[Dict[str, Any]] = []
     removed = 0
-    for raw in lines_path.read_text(encoding="utf-8").splitlines():
-        if not raw.strip():
-            continue
-        obj = json.loads(raw)
+    for obj in read_jsonl(lines_path):
         if obj.get("scene_id") == chapter_id:
             removed += 1
         else:
             kept_lines.append(obj)
     scenes_obj["scenes"] = kept_scenes
     scenes_path.write_text(json.dumps(scenes_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    with lines_path.open("w", encoding="utf-8", newline="\n") as f:
-        for obj in kept_lines:
-            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    write_jsonl(lines_path, kept_lines)
+    save_context_sources(conn, gid, kept_lines)
     manifest_path = pkg / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     counts = manifest.setdefault("counts", {})

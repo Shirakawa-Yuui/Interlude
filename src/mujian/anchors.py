@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from .package_files import open_jsonl_text, resolve_jsonl_path, write_jsonl
+
 
 _UID_RE = re.compile(r"^L(\d+)_([0-9a-f]{6})$")
 
@@ -55,24 +57,23 @@ def make_map_record(line: Dict[str, Any], anchor_status: str, matched_stage: Opt
 
 def read_uid_map(path: Path | str) -> Optional[List[Dict[str, Any]]]:
     p = Path(path)
-    if not p.exists():
+    if resolve_jsonl_path(p) is None:
         return None
     records: List[Dict[str, Any]] = []
-    for raw in p.read_text(encoding="utf-8").splitlines():
-        if raw.strip():
-            try:
-                records.append(json.loads(raw))
-            except json.JSONDecodeError:
-                continue
+    with open_jsonl_text(p) as fh:
+        for raw in fh:
+            if raw.strip():
+                try:
+                    records.append(json.loads(raw))
+                except json.JSONDecodeError:
+                    continue
     return records
 
 
 def write_uid_map(path: Path | str, records: Sequence[Dict[str, Any]]) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open("w", encoding="utf-8", newline="\n") as f:
-        for rec in records:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    write_jsonl(p, records)
 
 
 def _next_sequence(previous: Sequence[Dict[str, Any]]) -> int:
