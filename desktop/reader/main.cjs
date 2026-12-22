@@ -11,6 +11,7 @@ const { isTrustedAppUrl, isAllowedExternalUrl, isAllowedPermission } = require('
 let backend = null
 let backendTempDir = ''
 let mainWindow = null
+let splashWindow = null
 let baseUrl = ''
 let backendLog = []
 let shuttingDown = false
@@ -37,10 +38,11 @@ if (!hasSingleInstanceLock) {
   app.quit()
 } else {
   app.on('second-instance', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      mainWindow.show()
-      mainWindow.focus()
+    const target = mainWindow && !mainWindow.isDestroyed() ? mainWindow : splashWindow
+    if (target && !target.isDestroyed()) {
+      if (target.isMinimized()) target.restore()
+      target.show()
+      target.focus()
     }
   })
 }
@@ -176,6 +178,47 @@ function stopBackend() {
   cleanupBackendTemp()
 }
 
+function createLoadingWindow() {
+  const win = new BrowserWindow({
+    width: 420, height: 250, useContentSize: true, show: false,
+    resizable: false, maximizable: false, fullscreenable: false,
+    title: '幕间', backgroundColor: '#f4f3ef', icon: path.join(__dirname, 'assets', 'icon.ico'),
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#f4f3ef', symbolColor: '#5f6370', height: 36 },
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+  })
+  splashWindow = win
+  win.setMenuBarVisibility(false)
+  win.center()
+  win.once('ready-to-show', () => {
+    if (splashWindow === win && !win.isDestroyed()) {
+      win.show()
+      dbgProfile('loading-window shown')
+    }
+  })
+  win.on('closed', () => { if (splashWindow === win) splashWindow = null })
+  if (process.env.MUJIAN_SPLASH_CAPTURE) {
+    win.webContents.once('did-finish-load', () => {
+      setTimeout(async () => {
+        try {
+          const image = await win.webContents.capturePage()
+          fs.writeFileSync(process.env.MUJIAN_SPLASH_CAPTURE, image.toPNG())
+          dbgProfile('loading-window screenshot saved')
+        } catch (e) { dbgProfile('loading-window screenshot failed: ' + (e && e.message || e)) }
+      }, 250)
+    })
+  }
+  win.loadFile(path.join(__dirname, 'loading.html'))
+    .then(() => dbgProfile('loading-window loaded'))
+    .catch((e) => dbgProfile('loading-window failed: ' + (e && e.message || e)))
+  return win
+}
+function closeLoadingWindow() {
+  const win = splashWindow
+  splashWindow = null
+  if (win && !win.isDestroyed()) win.destroy()
+}
+
 async function createWindow() {
   const port = await freePort()
   const devRoot = path.resolve(__dirname, '..', '..')
@@ -183,7 +226,9 @@ async function createWindow() {
   fs.mkdirSync(dataDir, { recursive: true })
   startBackend(port, dataDir)
   baseUrl = `http://127.0.0.1:${port}`
+  createLoadingWindow()
   await waitForHealth(baseUrl)
+  if (shuttingDown) return
   dbgProfile('creating BrowserWindow')
   mainWindow = new BrowserWindow({
     width: 1440, height: 920, minWidth: 980, minHeight: 660, show: false,
@@ -192,7 +237,7 @@ async function createWindow() {
   })
   dbgProfile('BrowserWindow created')
   mainWindow.setMenuBarVisibility(false)
-  mainWindow.once('ready-to-show', () => { dbgProfile('ready-to-show'); mainWindow.show() })
+  mainWindow.once('ready-to-show', () => { dbgProfile('ready-to-show'); mainWindow.show(); closeLoadingWindow() })
   const contents = mainWindow.webContents
   contents.on('did-start-loading', () => dbgProfile('did-start-loading'))
   contents.on('dom-ready', () => dbgProfile('dom-ready'))
@@ -219,7 +264,10 @@ async function createWindow() {
   contents.on('will-attach-webview', (event) => event.preventDefault())
   mainWindow.on('closed', () => { mainWindow = null })
   dbgProfile('loadURL start')
-  try { await mainWindow.loadURL(baseUrl); dbgProfile('loadURL resolved') } catch (e) { dialog.showErrorBox('幕间启动失败', String(e) + '\n\n' + backendLog.slice(-6).join('')) }
+  try { await mainWindow.loadURL(baseUrl); dbgProfile('loadURL resolved') } catch (e) {
+    closeLoadingWindow()
+    dialog.showErrorBox('幕间启动失败', String(e) + '\n\n' + backendLog.slice(-6).join(''))
+  }
   if (startupProfile) {
     const perfScript = `(() => {
       const nav = performance.getEntriesByType('navigation')[0] || null
@@ -339,6 +387,7 @@ app.whenReady().then(async () => {
   })
   try { await createWindow(); dbg('createWindow resolved') } catch (e) {
     dbg('createWindow failed: ' + (e && e.stack || e))
+    closeLoadingWindow()
     dialog.showErrorBox('幕间启动失败', String(e) + '\n\n' + backendLog.slice(-10).join('')); app.quit()
   }
 })

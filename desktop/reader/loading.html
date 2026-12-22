@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>幕间</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --paper: #f4f3ef;
+        --ink: #23262c;
+        --quiet: #777d88;
+        --accent: #6e59d2;
+      }
+      * { box-sizing: border-box; }
+      html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+      body {
+        display: grid;
+        grid-template-rows: 36px 1fr;
+        color: var(--ink);
+        background:
+          radial-gradient(70% 90% at 50% 105%, rgba(110, 89, 210, 0.10), transparent 65%),
+          var(--paper);
+        font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
+        -webkit-font-smoothing: antialiased;
+        overflow: hidden;
+        user-select: none;
+      }
+      .chrome {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        height: 36px;
+        padding: 0 144px 0 16px;
+        color: var(--quiet);
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.16em;
+        -webkit-app-region: drag;
+      }
+      .chrome::before {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--accent);
+        content: "";
+      }
+      main {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 0 24px 22px;
+        text-align: center;
+      }
+      .icon-wrap {
+        display: grid;
+        place-items: center;
+        width: 62px;
+        height: 62px;
+        margin-bottom: 12px;
+        border-radius: 16px;
+        background: #ffffff;
+        box-shadow: 0 9px 26px rgba(43, 38, 92, 0.12), 0 0 0 1px rgba(35, 38, 44, 0.06);
+      }
+      .icon-wrap img { display: block; width: 56px; height: 56px; }
+      h1 {
+        margin: 0;
+        font-size: 23px;
+        font-weight: 650;
+        letter-spacing: 0.08em;
+      }
+      .sub {
+        margin: 7px 0 15px;
+        color: var(--quiet);
+        font-size: 12px;
+        letter-spacing: 0.04em;
+      }
+      .loader {
+        position: relative;
+        width: 156px;
+        height: 3px;
+        overflow: hidden;
+        border-radius: 99px;
+        background: rgba(110, 89, 210, 0.13);
+      }
+      .loader::after {
+        position: absolute;
+        inset: 0;
+        width: 44%;
+        border-radius: inherit;
+        background: linear-gradient(90deg, transparent, var(--accent), transparent);
+        content: "";
+        animation: glide 1.15s ease-in-out infinite;
+      }
+      @keyframes glide {
+        from { transform: translateX(-130%); }
+        to { transform: translateX(330%); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .loader::after { width: 100%; animation: none; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="chrome" aria-hidden="true">INTERLUDE</div>
+    <main aria-label="幕间正在启动">
+      <div class="icon-wrap"><img src="assets/icon-256.png" alt="" draggable="false"></div>
+      <h1>幕间</h1>
+      <p class="sub">正在准备阅读空间…</p>
+      <div class="loader" role="progressbar" aria-label="正在启动"></div>
+    </main>
+  </body>
+</html>
