@@ -72,7 +72,7 @@ function freePort() {
     })
   })
 }
-function waitForHealth(url, timeoutMs = 30000) {
+function waitForHealth(url, timeoutMs = 180000) {
   const started = Date.now()
   return new Promise((resolve, reject) => {
     const tick = () => {
