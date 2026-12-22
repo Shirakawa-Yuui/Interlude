@@ -13,5 +13,6 @@ interface Window {
     getAppInfo: () => Promise<{ version: string; platform: string; desktop: boolean; dataDir?: string }>
     checkUpdate: () => Promise<{ currentVersion: string; latestVersion: string; available: boolean; channel: string }>
     openRepository: () => Promise<boolean>
+    getPathForFile?: (file: File) => string
   }
 }

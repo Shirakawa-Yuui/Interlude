@@ -4,7 +4,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const net = require('node:net')
 const http = require('node:http')
-const { migratePortableData } = require('./dataMigration.cjs')
+const { migratePortableData, migrateReaderData } = require('./dataMigration.cjs')
 const { createUpdateService } = require('./updater-core.cjs')
 
 let backend = null
@@ -12,6 +12,7 @@ let mainWindow = null
 let baseUrl = ''
 let backendLog = []
 let shuttingDown = false
+let readerDataMigrationError = ''
 
 // 轻量诊断日志：仅在设置了 MUJIAN_READER_LOG 时写入，不收集任何用户内容。
 const debugLogFile = process.env.MUJIAN_READER_LOG || ''
@@ -27,6 +28,13 @@ app.on('will-quit', () => dbg('will-quit'))
 
 if (app.isPackaged) {
   try { migratePortableData(path.dirname(process.execPath), dbg) } catch (e) { dbg('migratePortableData error: ' + (e && e.stack || e)) }
+  try {
+    const migrated = migrateReaderData(path.dirname(process.execPath), dbg)
+    if (migrated && migrated.reason === 'error') readerDataMigrationError = migrated.error || '未知错误'
+  } catch (e) {
+    readerDataMigrationError = String(e && e.message || e)
+    dbg('migrateReaderData error: ' + (e && e.stack || e))
+  }
 }
 
 // 使用独立、可写的 ASCII 路径保存 Chromium 自身数据。
@@ -137,7 +145,7 @@ function stopBackend() {
 async function createWindow() {
   const port = await freePort()
   const devRoot = path.resolve(__dirname, '..', '..')
-  const dataDir = process.env.MUJIAN_DATA_DIR || (app.isPackaged ? path.join(app.getPath('userData'), 'reader-data') : path.join(devRoot, 'data'))
+  const dataDir = process.env.MUJIAN_DATA_DIR || (app.isPackaged ? path.join(path.dirname(process.execPath), 'InterludeData', 'reader-data') : path.join(devRoot, 'data'))
   fs.mkdirSync(dataDir, { recursive: true })
   startBackend(port, dataDir)
   baseUrl = `http://127.0.0.1:${port}`
@@ -156,6 +164,11 @@ async function createWindow() {
 
 app.whenReady().then(async () => {
   dbg('app ready')
+  if (readerDataMigrationError) {
+    dialog.showErrorBox('数据迁移失败', `无法将旧数据迁移到 InterludeData\\reader-data：\n${readerDataMigrationError}\n\n原数据未被删除，请检查文件占用或权限后重试。`)
+    app.quit()
+    return
+  }
   let updateService = null
   let repositoryUrl = 'https://github.com/Shirakawa-Yuui/Interlude'
   if (app.isPackaged) {
@@ -207,7 +220,7 @@ app.whenReady().then(async () => {
   })
   ipcMain.handle('mujian:app-info', () => ({
     version: app.getVersion(), platform: process.platform, desktop: true,
-    dataDir: app.isPackaged ? path.join(app.getPath('userData'), 'reader-data') : path.resolve(__dirname, '..', '..', 'data'),
+    dataDir: app.isPackaged ? path.join(path.dirname(process.execPath), 'InterludeData', 'reader-data') : path.resolve(__dirname, '..', '..', 'data'),
   }))
   const unavailable = () => { throw new Error('仅桌面安装版支持检查更新') }
   ipcMain.handle('mujian:update-check', () => updateService ? updateService.checkUpdate() : unavailable())

@@ -48,6 +48,8 @@ const cleaningPacks = ref<CleaningPackItem[]>([])
 const selectedCleaningPackId = ref('')
 const cleaningPacksLoading = ref(false)
 const selectedCleaningPack = computed(() => cleaningPacks.value.find((p) => p.id === selectedCleaningPackId.value) || null)
+const sidebarFileDragActive = ref(false)
+let sidebarFileDragDepth = 0
 const settingsOpen = ref(false)
 const showNarrationLabel = ref(localStorage.getItem('mujian:v3:showNarrationLabel') === '1')
 const showSceneBackground = ref(localStorage.getItem('mujian:v3:showSceneBackground') === '1')
@@ -685,6 +687,92 @@ async function submitImport() {
 }
 function closeImport() { if (!importDialog.value.loading) importDialog.value = { ...importDialog.value, open: false } }
 
+function hasDraggedFiles(event: DragEvent): boolean {
+  return Array.from(event.dataTransfer?.types || []).includes('Files')
+}
+function resetSidebarFileDrag() {
+  sidebarFileDragDepth = 0
+  sidebarFileDragActive.value = false
+}
+function onSidebarDragEnter(event: DragEvent) {
+  if (!hasDraggedFiles(event)) return
+  event.preventDefault()
+  sidebarFileDragDepth += 1
+  sidebarFileDragActive.value = true
+}
+function onSidebarDragOver(event: DragEvent) {
+  if (!hasDraggedFiles(event)) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+}
+function onSidebarDragLeave(event: DragEvent) {
+  if (!hasDraggedFiles(event)) return
+  sidebarFileDragDepth = Math.max(0, sidebarFileDragDepth - 1)
+  if (sidebarFileDragDepth === 0) sidebarFileDragActive.value = false
+}
+async function addCleaningPackFile(file: File, path: string) {
+  let res: { pack: CleaningPackItem; items: CleaningPackItem[] }
+  if (path) {
+    res = await api.post<{ pack: CleaningPackItem; items: CleaningPackItem[] }>('/api/cleaning/packs', { source_path: path })
+  } else {
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    let binary = ''
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+    res = await api.post<{ pack: CleaningPackItem; items: CleaningPackItem[] }>('/api/cleaning/packs', { content_base64: btoa(binary) })
+  }
+  cleaningPacks.value = res.items
+  selectedCleaningPackId.value = res.pack.id
+  return res.pack
+}
+async function onSidebarFileDrop(event: DragEvent) {
+  if (!hasDraggedFiles(event)) return
+  event.preventDefault()
+  resetSidebarFileDrag()
+  const files = Array.from(event.dataTransfer?.files || [])
+  if (!files.length) { v3Toast('没有可载入的文件', 'error'); return }
+  const loadedPacks: string[] = []
+  const importedGames: any[] = []
+  const errors: string[] = []
+  try {
+    for (const file of files) {
+      const lower = file.name.toLowerCase()
+      const path = window.mujian?.getPathForFile?.(file) || ''
+      if (lower.endsWith('.scc')) {
+        try { loadedPacks.push((await addCleaningPackFile(file, path)).name) }
+        catch (e) { errors.push(`${file.name}：${errorMessage(e)}`) }
+      } else if (lower.endsWith('.sct')) {
+        if (!path) { errors.push(`${file.name}：无法读取文件路径`); continue }
+        try { importedGames.push(await api.post<any>('/api/library/import', { source_path: path })) }
+        catch (e) { errors.push(`${file.name}：${errorMessage(e)}`) }
+      } else {
+        errors.push(`${file.name}：仅支持 .scc 清洗包或 .sct 标准包`)
+      }
+    }
+    if (importedGames.length) {
+      const last = importedGames[importedGames.length - 1]
+      const gid = last.game_id
+      await reloadAll(gid, true)
+      selectedGameId.value = gid; selectedChapterId.value = null; selectedCharacterId.value = null; activeSceneId.value = null
+      selectedAnalysisChapterIds.value = []; analysisAnchorId.value = null; focusLineUid.value = null; restoreSearch.value = null
+      const importedChapters = chaptersByGame.value[gid] || []
+      if (importedChapters.length) { selectedChapterId.value = importedChapters[0].id; readerNonce.value++ }
+      if (!expanded.value.includes(gid)) expanded.value = [...expanded.value, gid]
+      markersNonce.value++
+      mode.value = 'dialogue'; leftCollapsed.value = false
+    } else if (loadedPacks.length) {
+      await loadCleaningPacks()
+      mode.value = 'clean'; leftCollapsed.value = false
+    }
+    const messages: string[] = []
+    if (loadedPacks.length) messages.push(`已载入 ${loadedPacks.length} 个清洗包`)
+    if (importedGames.length) messages.push(`已导入 ${importedGames.length} 个标准包`)
+    if (messages.length) v3Toast(messages.join('，'))
+    else v3Toast(errors[0] || '无法载入：请拖入 .scc 清洗包或 .sct 标准包', 'error', 5200)
+  } catch (e) {
+    v3Toast(errorMessage(e), 'error', 5200)
+  }
+}
+
 function closeMenus() { contextMenu.value = null; ctxMenuReady.value = false }
 async function onWorkspaceKey(e: KeyboardEvent) {
   if (mode.value !== 'analysis' || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'a') return
@@ -734,6 +822,7 @@ async function openUpdateRepository() {
 onMounted(async () => {
   window.addEventListener('click', closeMenus)
   window.addEventListener('keydown', onWorkspaceKey)
+  window.addEventListener('dragend', resetSidebarFileDrag)
   void loadAppVersion()
   try {
     const last = localStorage.getItem('mujian:v3:last-game') || undefined
@@ -747,6 +836,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('click', closeMenus)
   window.removeEventListener('keydown', onWorkspaceKey)
+  window.removeEventListener('dragend', resetSidebarFileDrag)
   if (railDebounce) window.clearTimeout(railDebounce)
   railSeq++
 })
@@ -769,25 +859,32 @@ onBeforeUnmount(() => {
 
     <section class="workspace-area">
       <div class="workspace-body" :class="{ 'left-collapsed': leftCollapsed, 'right-collapsed': rightCollapsed || mode === 'clean' }">
-        <CleaningSidebar
-          v-if="mode === 'clean' && !leftCollapsed"
-          :packs="cleaningPacks" :selected-id="selectedCleaningPackId" :loading="cleaningPacksLoading"
-          @select="selectCleaningPack" @add="addCleaningPack" @delete="deleteCleaningPack"
-          @add-path="addCleaningPackFromPath"
-          @reorder="reorderCleaningPacks" @export-template="exportCleaningTemplate" @toggle-collapse="leftCollapsed = true"
-          @rename="openCleaningRename"
-        />
-        <WsLeftSidebar
-          v-else-if="!leftCollapsed" :mode="mode" :games="games" :characters-by-game="charactersByGame"
-          :expanded="expanded" :selected-game-id="selectedGameId" :selected-chapter-id="selectedChapterId"
-          :selected-character-id="selectedCharacterId" :progress-by-chapter="progressByChapter"
-          :selected-analysis-chapter-ids="selectedAnalysisChapterIds" :analysis-anchor-id="analysisAnchorId"
-          @select-game="selectGame" @select-chapter="selectChapter" @select-character="selectCharacter"
-          @select-analysis-chapter="selectAnalysisChapter" @toggle-analysis-chapter="toggleAnalysisChapter" @select-analysis-range="selectAnalysisRange"
-          @toggle-expand="toggleExpand" @toggle-collapse="leftCollapsed = true" @add-game="openImportDialog"
-          @expand-all="expandAll" @context-menu="openContext"
-          @rename-game="onSidebarRenameGame" @rename-chapter="onSidebarRenameChapter"
-        />
+        <div
+          v-if="!leftCollapsed"
+          class="left-drop-zone" :class="{ 'is-file-drag': sidebarFileDragActive }"
+          @dragenter="onSidebarDragEnter" @dragover="onSidebarDragOver"
+          @dragleave="onSidebarDragLeave" @drop="onSidebarFileDrop"
+        >
+          <CleaningSidebar
+            v-if="mode === 'clean'"
+            :packs="cleaningPacks" :selected-id="selectedCleaningPackId" :loading="cleaningPacksLoading"
+            @select="selectCleaningPack" @add="addCleaningPack" @delete="deleteCleaningPack"
+            @add-path="addCleaningPackFromPath"
+            @reorder="reorderCleaningPacks" @export-template="exportCleaningTemplate" @toggle-collapse="leftCollapsed = true"
+            @rename="openCleaningRename"
+          />
+          <WsLeftSidebar
+            v-else :mode="mode" :games="games" :characters-by-game="charactersByGame"
+            :expanded="expanded" :selected-game-id="selectedGameId" :selected-chapter-id="selectedChapterId"
+            :selected-character-id="selectedCharacterId" :progress-by-chapter="progressByChapter"
+            :selected-analysis-chapter-ids="selectedAnalysisChapterIds" :analysis-anchor-id="analysisAnchorId"
+            @select-game="selectGame" @select-chapter="selectChapter" @select-character="selectCharacter"
+            @select-analysis-chapter="selectAnalysisChapter" @toggle-analysis-chapter="toggleAnalysisChapter" @select-analysis-range="selectAnalysisRange"
+            @toggle-expand="toggleExpand" @toggle-collapse="leftCollapsed = true" @add-game="openImportDialog"
+            @expand-all="expandAll" @context-menu="openContext"
+            @rename-game="onSidebarRenameGame" @rename-chapter="onSidebarRenameChapter"
+          />
+        </div>
         <main class="center-wrap">
       <div v-if="booting" class="loading-block"><span class="spinner" /> 正在加载…</div>
       <div v-else-if="bootError" class="empty-state"><div class="empty-icon"><TriangleAlert :size="23" /></div><h4>加载失败</h4><p>{{ bootError }}</p><button type="button" class="btn btn-sm btn-soft" @click="boot()"><RefreshCw :size="13" /> 重试</button></div>
@@ -960,6 +1057,9 @@ onBeforeUnmount(() => {
 .workspace-body.left-collapsed { grid-template-columns: minmax(0, 1fr) 286px; }
 .workspace-body.right-collapsed { grid-template-columns: 226px minmax(0, 1fr); }
 .workspace-body.left-collapsed.right-collapsed { grid-template-columns: minmax(0, 1fr); }
+.left-drop-zone { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.left-drop-zone > :deep(.cleaning-sidebar), .left-drop-zone > :deep(.left-sidebar) { flex: 1; min-height: 0; }
+.left-drop-zone.is-file-drag::after { content: '松开以载入清洗包或标准包'; position: absolute; inset: 8px; z-index: 20; display: grid; place-items: center; padding: 12px; border: 1px dashed var(--accent); border-radius: 8px; background: color-mix(in srgb, var(--accent-soft) 90%, transparent); color: var(--accent); font-size: 11px; font-weight: 600; line-height: 1.6; text-align: center; pointer-events: none; }
 .center-wrap { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
 .center-wrap > :deep(.reader-pane), .center-wrap > :deep(.character-pane), .center-wrap > :deep(.analysis-pane), .center-wrap > :deep(.cleaning-pane) { flex: 1; min-height: 0; height: auto; }
 .mode-restore-bar { flex: 0 0 42px; display: flex; align-items: center; gap: 8px; padding: 0 10px; border-bottom: 1px solid var(--border); background: var(--surface); }

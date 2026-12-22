@@ -1,7 +1,7 @@
 {
   "name": "幕间",
   "name_en": "Interlude",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "channel": "stable",
   "update": {
     "provider": "github",
