@@ -351,11 +351,14 @@ async function resumeLastReading(): Promise<void> {
   const gid = selectedGameId.value
   if (!gid || selectedChapterId.value || activeSceneId.value) return
   try {
-    const res = await api.get<{ progress?: { scene_id?: string | null } | null }>(`/api/games/${gid}/progress`)
+    const res = await api.get<{ progress?: { scene_id?: string | null; line_uid?: string | null } | null }>(`/api/games/${gid}/progress`)
     const sceneId = res.progress?.scene_id
-    if (!sceneId) return
+    const lineUid = res.progress?.line_uid
+    if (!sceneId || !lineUid) return
     const chapters = chaptersByGame.value[gid] || []
     if (!chapters.some((ch) => ch.id === sceneId)) return
+    // 恢复使用全局最近阅读点，避免章节级映射滞后时回到更早的台词。
+    progressByChapter.value = { ...progressByChapter.value, [sceneId]: lineUid }
     selectedChapterId.value = sceneId
     selectedCharacterId.value = null
     readerNonce.value++
@@ -381,7 +384,8 @@ async function watchStartupRefresh() {
       try { status = await api.get<{ phase?: string; errors?: string[] }>('/api/startup-status') }
       catch { return }
       if (status.phase === 'done') {
-        await reloadAll(selectedGameId.value || undefined, true)
+        // 不传 preferGameId：启动维护完成后只刷新数据，不清掉已恢复的章节/阅读点。
+        await reloadAll(undefined, true)
         if (status.errors?.length) v3Toast('后台整理完成，但有部分数据未能载入', 'error', 5200)
         return
       }

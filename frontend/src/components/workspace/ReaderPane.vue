@@ -281,7 +281,11 @@ async function loadLines(target?: string, preserveSelection = false, forceTop = 
       }
       await nextTick()
       if (targetLine) {
-        window.setTimeout(() => scrollToUid(targetLine.line_uid, false), 60)
+        window.setTimeout(() => {
+          // 进度保存的是固定阅读锚点（视口顶部+135px）下的台词；恢复时应放回同一位置。
+          if (wanted && !explicitTarget) scrollToReadingAnchor(targetLine.line_uid)
+          else scrollToUid(targetLine.line_uid, false)
+        }, 60)
         if (explicitTarget) saveProgress(targetLine.line_uid)
       }
     }
@@ -349,6 +353,21 @@ function scrollToUid(uid: string, smooth = true) {
     const el = document.getElementById(`ws-line-${uid}`)
     el?.scrollIntoView({ block: 'center', behavior: smooth ? 'smooth' : 'auto' })
     window.setTimeout(() => { suppressScroll = false }, smooth ? 520 : 180)
+  })
+}
+function scrollToReadingAnchor(uid: string) {
+  if (!uid) return
+  suppressScroll = true
+  nextTick(() => {
+    const el = scrollEl.value
+    const row = document.getElementById(`ws-line-${uid}`)
+    if (el && row) {
+      const box = el.getBoundingClientRect()
+      const line = row.getBoundingClientRect()
+      const anchorY = box.top + Math.min(135, box.height / 2)
+      el.scrollTop += line.top + line.height / 2 - anchorY
+    }
+    window.setTimeout(() => { suppressScroll = false }, 180)
   })
 }
 function flash(uid: string) {

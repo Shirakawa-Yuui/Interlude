@@ -274,6 +274,11 @@ async function createWindow() {
       const fonts = resources.filter((e) => /\\.woff2(?:$|[?#])/.test(e.name))
       const mark = performance.getEntriesByName('mujian:booted')[0] || null
       const faces = document.fonts ? Array.from(document.fonts) : []
+      const scroller = document.querySelector('.reader-scroll')
+      const hit = scroller ? document.elementFromPoint(
+        scroller.getBoundingClientRect().left + Math.min(110, scroller.getBoundingClientRect().width / 2),
+        scroller.getBoundingClientRect().top + Math.min(135, scroller.getBoundingClientRect().height / 2),
+      ) : null
       const mb = (value) => Math.round(value / 1048576 * 10) / 10
       return {
         nowMs: Math.round(performance.now()),
@@ -287,6 +292,10 @@ async function createWindow() {
         fontMaxMs: Math.round(Math.max(0, ...fonts.map((e) => e.duration))),
         fontStatus: document.fonts ? document.fonts.status : null,
         loadedFaces: faces.filter((f) => f.status === 'loaded').length,
+        chapter: document.querySelector('.chapter-heading h1')?.textContent?.trim() || null,
+        folder: document.querySelector('.game-overview h1')?.textContent?.trim() || null,
+        scrollTop: scroller ? Math.round(scroller.scrollTop) : null,
+        anchorUid: hit?.closest('[data-line-uid]')?.getAttribute('data-line-uid') || null,
       }
     })()`
     const collect = async (label) => {
@@ -298,6 +307,7 @@ async function createWindow() {
     void collect('at-loadURL-resolved')
     setTimeout(() => { void collect('1000ms-after-loadURL') }, 1000)
     setTimeout(() => { void collect('3000ms-after-loadURL') }, 3000)
+    setTimeout(() => { void collect('6000ms-after-loadURL') }, 6000)
   }
 }
 

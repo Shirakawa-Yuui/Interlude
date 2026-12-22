@@ -267,6 +267,13 @@ class V12Tests(unittest.TestCase):
         self.assertIn("--onedir", script)
         self.assertNotIn("--onefile", script)
 
+    def test_startup_refresh_preserves_reading_position(self):
+        workspace = (ROOT / "frontend" / "src" / "views" / "WorkspaceView.vue").read_text(encoding="utf-8")
+        reader = (ROOT / "frontend" / "src" / "components" / "workspace" / "ReaderPane.vue").read_text(encoding="utf-8")
+        self.assertIn("await reloadAll(undefined, true)", workspace)
+        self.assertIn("progressByChapter.value = { ...progressByChapter.value, [sceneId]: lineUid }", workspace)
+        self.assertIn("scrollToReadingAnchor(targetLine.line_uid)", reader)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
