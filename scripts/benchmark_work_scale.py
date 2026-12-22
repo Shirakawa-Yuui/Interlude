@@ -214,6 +214,68 @@ def regression_slope_per_100(points: list[int], values: list[float]) -> tuple[fl
     return slope * 100, intercept, r2
 
 
+def _dir_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+def _vacuumed_shared_size(db: Path, drop_tables: tuple[str, ...] = ()) -> int:
+    """把共享库快照到临时文件，按需删表后 VACUUM，返回紧凑后的实际字节数。"""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        tmp = Path(td)
+        raw = tmp / "raw.sqlite3"
+        src = sqlite3.connect(str(db))
+        dst = sqlite3.connect(str(raw))
+        try:
+            src.backup(dst)
+            for table in drop_tables:
+                dst.execute(f'DROP TABLE IF EXISTS "{table}"')
+            dst.commit()
+        finally:
+            src.close()
+            dst.close()
+        compact = tmp / "compact.sqlite3"
+        conn = sqlite3.connect(str(raw))
+        try:
+            conn.execute("VACUUM INTO ?", (str(compact),))
+        finally:
+            conn.close()
+        return compact.stat().st_size
+
+
+def storage_report(data: Path, db: Path, library: Path, works: int) -> dict:
+    """实际占用 + 按类别拆分的共享库页大小（游戏目录 / 场景 / 书签收藏）。"""
+    total_bytes = _dir_bytes(data)
+    library_bytes = _dir_bytes(library)
+    shared_actual = total_bytes - library_bytes
+    full = _vacuumed_shared_size(db)
+    without_scenes = _vacuumed_shared_size(db, ("custom_scene_index", "custom_scenes"))
+    without_bookmarks = _vacuumed_shared_size(db, ("bookmark_line_cache", "bookmarks"))
+    shared_base = _vacuumed_shared_size(
+        db, ("custom_scene_index", "custom_scenes", "bookmark_line_cache", "bookmarks")
+    )
+    scenes = max(0, full - without_scenes)
+    bookmarks = max(0, full - without_bookmarks)
+    game_shared = shared_base
+    per_work_avg = library_bytes / works if works else 0
+    return {
+        "data_dir_bytes": total_bytes,
+        "library_bytes": library_bytes,
+        "shared_actual_bytes": shared_actual,
+        "shared_vacuum_bytes": full,
+        "game_shared_bytes": game_shared,
+        "custom_scene_bytes": scenes,
+        "bookmark_bytes": bookmarks,
+        "per_work_avg_bytes": per_work_avg,
+        "sum_check_bytes": game_shared + scenes + bookmarks,
+    }
+
+
+def _mb(value: float) -> str:
+    return f"{value / 1024 / 1024:.2f} MB"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--works", type=int, default=10000)
@@ -262,11 +324,12 @@ def main() -> int:
         print(f"空库 create_app：{create_ms:.1f} ms；startup_errors={app.state.startup_info['errors']}")
 
         results: dict[int, dict[str, dict]] = {p: {} for p in points}
+        storage: dict[int, dict] = {}
         payload = {
             "works": args.works, "points": points, "repeats": args.repeats,
             "lines_per_work": args.lines_per_work, "extras": not args.no_extras,
             "empty_create_app_ms": create_ms, "warm_backfill_seconds": 0.0,
-            "results": results, "complete": False,
+            "results": results, "storage": storage, "complete": False,
         }
 
         def save_results() -> None:
@@ -303,6 +366,19 @@ def main() -> int:
                 results[point][path] = {"median_ms": ms, "min_ms": mn, "max_ms": mx, "bytes": size}
                 save_results()
                 print(f"  {ms:10.1f} ms (min {mn:8.1f}, max {mx:8.1f})  {path}  [{size} bytes]", flush=True)
+            size_info = storage_report(data, db, library, point)
+            storage[point] = size_info
+            save_results()
+            print(
+                f"  磁盘：data {_mb(size_info['data_dir_bytes'])} = 共享库(实测) {_mb(size_info['shared_actual_bytes'])}"
+                f" + 工作库 {_mb(size_info['library_bytes'])}（单部均值 {size_info['per_work_avg_bytes'] / 1024:.1f} KB）",
+                flush=True,
+            )
+            print(
+                f"  共享库拆分(vacuum)：游戏目录/角色/章节/行目录 {_mb(size_info['game_shared_bytes'])}，"
+                f"场景 {_mb(size_info['custom_scene_bytes'])}，书签/收藏 {_mb(size_info['bookmark_bytes'])}",
+                flush=True,
+            )
 
         extra_label = "" if args.no_extras else "（同时增加 100 个场景 + 100 个收藏）"
         print(f"\n=== 每增加 100 部作品{extra_label}的延迟增量（最小二乘，单位 ms） ===")

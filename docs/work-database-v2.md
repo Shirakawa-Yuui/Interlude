@@ -185,14 +185,35 @@ python -X utf8 scripts/benchmark_work_scale.py --works 10000 --points 10000 --re
 
 | 接口 | 1,000 档 | 10,000 档 | 优化前 1,000 档 | 优化前 10,000 档 |
 |---|---:|---:|---:|---:|
-| `/api/library/rail/scenes?limit=40` | 76.3 | 428.4 | 10,271 | 176,822 |
-| `/api/library/rail/bookmarks?limit=40` | 166.4 | 241.7 | 9,876 | 184,709 |
-| `/api/overview` | 270.4 | 1,435.9 | 57,886 | 683,522 |
-| `/api/custom-scenes`（无 limit） | 555.1 | 9,821.4 | 33,091 | 未完成 |
-| `/api/custom-scenes?limit=100` | 177.6 | 198.0 | — | — |
-| `/api/bookmarks`（无 limit） | 415.3 | 3,058.1 | 13,939 | 未完成 |
-| `/api/bookmarks?limit=100` | 146.0 | 173.6 | — | — |
+| `/api/library/rail/scenes?limit=40` | 103.9 | 423.9 | 10,271 | 176,822 |
+| `/api/library/rail/bookmarks?limit=40` | 39.7 | 215.1 | 9,876 | 184,709 |
+| `/api/overview` | 165.6 | 1,410.1 | 57,886 | 683,522 |
+| `/api/custom-scenes`（无 limit） | 569.5 | 9,937.9 | 33,091 | 未完成 |
+| `/api/custom-scenes?limit=100` | 129.6 | 156.3 | — | — |
+| `/api/bookmarks`（无 limit） | 354.9 | 3,127.4 | 13,939 | 未完成 |
+| `/api/bookmarks?limit=100` | 95.8 | 216.2 | — | — |
 
-索引首次回填耗时：1,000 档 4.9 秒、10,000 档 102.5 秒（一次性、后台）。
+同一次运行的其余基准：`/api/health` 7.8 / 13.8 ms，`/api/library/tree` 60.3 / 468.5 ms，
+`/api/games` 146.0 / 1,300.5 ms。
+
+索引首次回填耗时：1,000 档 5.5 秒、10,000 档 101.7 秒（一次性、后台）。
 不带 `limit` 的全量详情接口仍然受 17 MB / 12.8 MB 响应装配与序列化限制；
 UI 热路径（场景栏/书签栏/overview）已不再逐作品开库。
+
+### 合成数据磁盘占用
+
+每部作品 3 句台词、1 个角色、1 个内置章节，等量自定义场景与书签（收藏）：
+
+| 类别 | 1,000 档 | 10,000 档 |
+|---|---:|---:|
+| data 目录实际总占用 | 81.70 MB | 814.71 MB |
+| 工作库合计（`library/<gid>/work.sqlite3`） | 78.12 MB | 781.25 MB |
+| 单部工作库平均 | 80.0 KB | 80.0 KB |
+| 共享库实测（含 WAL/SHM） | 3.57 MB | 33.46 MB |
+| 其中：游戏目录/角色/章节/行目录 | 1.12 MB | 9.19 MB |
+| 其中：自定义场景（表 + 索引缓存） | 1.23 MB | 12.07 MB |
+| 其中：书签/收藏（表 + 台词快照） | 1.20 MB | 11.68 MB |
+
+共享库拆分是用删除对应表并 `VACUUM` 后的紧凑页大小差值估算；游戏目录项包含
+`games/game_catalog/characters/scenes/line_directory` 等共享元数据，不含工作库。
+本项目的“书签”和“收藏”共用 `bookmarks` 表，不重复计费。
