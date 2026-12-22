@@ -6,108 +6,63 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>幕间</title>
     <style>
-      :root {
-        color-scheme: light;
-        --ink: #23262c;
-        --quiet: #777d88;
-        --accent: #6e59d2;
-      }
       * { box-sizing: border-box; }
       html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: transparent; }
       body {
-        color: var(--ink);
+        color-scheme: light;
         font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
         -webkit-font-smoothing: antialiased;
         user-select: none;
       }
       .window {
-        display: grid;
-        grid-template-rows: 38px 1fr;
+        position: relative;
         width: 100%;
         height: 100%;
         overflow: hidden;
         border-radius: 24px;
         background: #ffffff;
       }
-      .chrome {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        height: 38px;
-        padding: 0 20px;
-        color: var(--quiet);
-        font-size: 10px;
-        font-weight: 600;
-        letter-spacing: 0.16em;
-        -webkit-app-region: drag;
-      }
-      .chrome::before {
-        width: 6px;
-        height: 6px;
-        border-radius: 50%;
-        background: var(--accent);
-        content: "";
-      }
-      main {
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        padding: 0 28px 22px;
-        text-align: center;
-        -webkit-app-region: drag;
-      }
-      .icon-wrap {
-        display: grid;
-        place-items: center;
-        width: 62px;
-        height: 62px;
-        margin-bottom: 15px;
-        border-radius: 16px;
-        background: #ffffff;
-        box-shadow: 0 9px 26px rgba(43, 38, 92, 0.12), 0 0 0 1px rgba(35, 38, 44, 0.06);
-      }
-      .icon-wrap img { display: block; width: 56px; height: 56px; }
-      .sub {
-        margin: 0 0 17px;
-        color: #4f5561;
-        font-size: 13px;
-        letter-spacing: 0.04em;
-      }
-      .loader {
-        position: relative;
-        width: 156px;
-        height: 3px;
-        overflow: hidden;
-        border-radius: 99px;
-        background: rgba(110, 89, 210, 0.13);
-      }
-      .loader::after {
+      .art {
         position: absolute;
         inset: 0;
-        width: 44%;
-        border-radius: inherit;
-        background: linear-gradient(90deg, transparent, var(--accent), transparent);
-        content: "";
-        animation: glide 1.15s ease-in-out infinite;
+        display: block;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        user-select: none;
       }
-      @keyframes glide {
-        from { transform: translateX(-130%); }
-        to { transform: translateX(330%); }
+      .scrollbar {
+        position: absolute;
+        left: 97px;
+        top: 172px;
+        width: 235px;
+        height: 2px;
+        overflow: hidden;
+        border-radius: 99px;
+        background: #eceaf9;
+      }
+      .scrollbar::after {
+        display: block;
+        width: 38%;
+        height: 100%;
+        border-radius: inherit;
+        background: linear-gradient(90deg, #bdb7e4, #6e59d2 48%, #8f7fe0 70%, #c7c2e6);
+        content: "";
+        animation: loading-thumb 1.25s ease-in-out infinite alternate;
+      }
+      @keyframes loading-thumb {
+        from { transform: translateX(-100%); }
+        to { transform: translateX(264%); }
       }
       @media (prefers-reduced-motion: reduce) {
-        .loader::after { width: 100%; animation: none; }
+        .scrollbar::after { transform: translateX(82%); animation: none; }
       }
     </style>
   </head>
   <body>
     <div class="window">
-      <div class="chrome" aria-hidden="true">INTERLUDE</div>
-      <main aria-label="正在启动">
-        <div class="icon-wrap"><img src="assets/icon-256.png" alt="" draggable="false"></div>
-        <p class="sub">正在准备阅读空间…</p>
-        <div class="loader" role="progressbar" aria-label="正在启动"></div>
-      </main>
+      <img class="art" src="assets/loading-art.png" alt="" aria-hidden="true" draggable="false">
+      <div class="scrollbar" role="progressbar" aria-label="正在翻找台词簿"></div>
     </div>
   </body>
 </html>

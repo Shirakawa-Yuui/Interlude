@@ -41,6 +41,6 @@ assert.match(mainSource, /if \(!hasSingleInstanceLock\) return/)
 assert.match(mainSource, /loading\.html/)
 const loadingHtml = fs.readFileSync(path.join(__dirname, '..', 'desktop', 'reader', 'loading.html'), 'utf8')
 assert.match(loadingHtml, /Content-Security-Policy/)
-assert.match(loadingHtml, /assets\/icon-256\.png/)
+assert.match(loadingHtml, /assets\/loading-art\.png/)
 
 console.log('desktop security tests: OK')
