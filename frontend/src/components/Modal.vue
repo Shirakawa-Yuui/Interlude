@@ -3,7 +3,7 @@ import { onBeforeUnmount, onMounted } from 'vue'
 import { X } from 'lucide-vue-next'
 
 const props = withDefaults(
-  defineProps<{ title: string; subtitle?: string; width?: string; closeOnBackdrop?: boolean }>(),
+  defineProps<{ title: string; subtitle?: string; width?: string; closeOnBackdrop?: boolean; maxHeight?: string; scrollBody?: boolean }>(),
   { width: '540px', closeOnBackdrop: true },
 )
 const emit = defineEmits<{ (e: 'close'): void }>()
@@ -27,7 +27,7 @@ onBeforeUnmount(() => {
 <template>
   <Teleport to="body">
     <div class="modal-backdrop" @mousedown.self="backdrop">
-      <section class="modal-panel" :style="{ width: `min(100%, ${props.width})` }" role="dialog" aria-modal="true" :aria-label="props.title">
+      <section class="modal-panel" :class="{ 'modal-panel-scroll-body': props.scrollBody }" :style="{ width: `min(100%, ${props.width})`, ...(props.maxHeight ? { maxHeight: props.maxHeight } : {}) }" role="dialog" aria-modal="true" :aria-label="props.title">
         <header class="modal-head">
           <div>
             <h2 class="modal-title">{{ props.title }}</h2>
@@ -45,4 +45,3 @@ onBeforeUnmount(() => {
     </div>
   </Teleport>
 </template>
-
