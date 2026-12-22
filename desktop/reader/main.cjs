@@ -1,10 +1,11 @@
-const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron')
+const { app, BrowserWindow, dialog, ipcMain, shell, net: electronNet } = require('electron')
 const { spawn } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
 const net = require('node:net')
 const http = require('node:http')
 const { migratePortableData } = require('./dataMigration.cjs')
+const { createUpdateService } = require('./updater-core.cjs')
 
 let backend = null
 let mainWindow = null
@@ -155,6 +156,23 @@ async function createWindow() {
 
 app.whenReady().then(async () => {
   dbg('app ready')
+  let updateService = null
+  if (app.isPackaged) {
+    try {
+      const updateConfig = JSON.parse(fs.readFileSync(path.join(process.resourcesPath, 'update-config.json'), 'utf8'))
+      const repository = String(updateConfig.repository || '')
+      const manifestUrl = process.env.MUJIAN_UPDATE_MANIFEST_URL || `https://github.com/${repository}/releases/latest/download/${updateConfig.manifest_asset || 'latest.json'}`
+      updateService = createUpdateService({
+        appDir: path.dirname(process.execPath),
+        userDataDir: app.getPath('userData'),
+        currentVersion: app.getVersion(),
+        manifestUrl,
+        fetchImpl: (url, init) => electronNet.fetch(url, init),
+        nodeExecutable: process.execPath,
+        notify: (progress) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('mujian-update-progress', progress) },
+      })
+    } catch (e) { dbg('update service init failed: ' + (e && e.stack || e)) }
+  }
   const dialogStateFile = () => path.join(app.getPath('userData'), 'dialog-state.json')
   let lastDialogDir = ''
   try {
@@ -193,7 +211,23 @@ app.whenReady().then(async () => {
     version: app.getVersion(), platform: process.platform, desktop: true,
     dataDir: app.isPackaged ? path.join(app.getPath('userData'), 'reader-data') : path.resolve(__dirname, '..', '..', 'data'),
   }))
-  try { await createWindow(); dbg('createWindow resolved') } catch (e) {
+  const unavailable = () => { throw new Error('仅桌面安装版支持检查更新') }
+  ipcMain.handle('mujian:update-check', () => updateService ? updateService.checkUpdate() : unavailable())
+  ipcMain.handle('mujian:update-download', () => updateService ? updateService.downloadUpdate() : unavailable())
+  ipcMain.handle('mujian:update-state', () => updateService ? updateService.getState() : { status: 'unavailable', rollbackAvailable: false, ready: false })
+  ipcMain.handle('mujian:update-install', () => {
+    if (!updateService) return unavailable()
+    const result = updateService.installUpdate()
+    setTimeout(() => app.quit(), 350)
+    return result
+  })
+  ipcMain.handle('mujian:update-rollback', () => {
+    if (!updateService) return unavailable()
+    const result = updateService.rollbackUpdate()
+    setTimeout(() => app.quit(), 350)
+    return result
+  })
+  try { await createWindow(); dbg('createWindow resolved'); if (updateService) updateService.confirmStarted() } catch (e) {
     dbg('createWindow failed: ' + (e && e.stack || e))
     dialog.showErrorBox('幕间启动失败', String(e) + '\n\n' + backendLog.slice(-10).join('')); app.quit()
   }

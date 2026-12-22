@@ -12,7 +12,7 @@ import zipfile
 
 
 COMPONENTS = {
-    "shell": ["resources/app", "Interlude.exe"],
+    "shell": ["resources/app", "Interlude.exe", "resources/update-config.json"],
     "web": ["resources/web"],
     "templates": ["resources/templates"],
     "backend": ["resources/backend/mujian-reader-server.exe"],
@@ -75,6 +75,7 @@ def main() -> int:
             "size": archive.stat().st_size,
             "url": f"{version}/components/{archive_name}",
             "target": paths[0],
+            "targets": paths,
         }
         print(f"component {name}: {archive_name} ({archive.stat().st_size} bytes)")
 

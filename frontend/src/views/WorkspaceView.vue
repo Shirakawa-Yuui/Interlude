@@ -55,6 +55,13 @@ watch(showNarrationLabel, (v) => { try { localStorage.setItem('mujian:v3:showNar
 watch(showSceneBackground, (v) => { try { localStorage.setItem('mujian:v3:showSceneBackground', v ? '1' : '0') } catch {} })
 const booting = ref(true)
 const appVersion = ref('—')
+const updateInfo = ref<{ currentVersion: string; latestVersion: string; available: boolean; channel: string; changedComponents: string[]; totalBytes: number } | null>(null)
+const updateState = ref<{ status: string; version?: string; fromVersion?: string; message?: string; rollbackAvailable: boolean; ready: boolean }>({ status: 'idle', rollbackAvailable: false, ready: false })
+const updateBusy = ref(false)
+const updateMessage = ref('')
+const updateProgress = ref('')
+let unsubscribeUpdateProgress: (() => void) | null = null
+const desktopUpdateSupported = computed(() => !!window.mujian?.checkUpdate)
 const bootError = ref('')
 const contextMenu = ref<ContextMenuState | null>(null)
 const ctxMenuEl = ref<HTMLElement | null>(null)
@@ -705,10 +712,68 @@ async function loadAppVersion() {
     }
   } catch { appVersion.value = '—' }
 }
+function formatBytes(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0 B'
+  if (value < 1024 * 1024) return `${Math.max(1, Math.round(value / 1024))} KB`
+  return `${(value / 1024 / 1024).toFixed(1)} MB`
+}
+const updateStatusText = computed(() => {
+  if (updateBusy.value) return updateProgress.value || updateMessage.value || '正在处理…'
+  if (updateMessage.value) return updateMessage.value
+  if (updateState.value.status === 'failed' && updateState.value.message) return updateState.value.message
+  if (updateState.value.status === 'success' && updateState.value.message) return updateState.value.message
+  return '检查 GitHub Releases 获取更新'
+})
+async function refreshUpdateState() {
+  if (!window.mujian?.getUpdateState) return
+  try { updateState.value = await window.mujian.getUpdateState() } catch {}
+}
+async function checkForUpdates() {
+  if (updateBusy.value || !window.mujian?.checkUpdate) return
+  updateBusy.value = true; updateMessage.value = '正在检查更新…'; updateInfo.value = null
+  try {
+    const info = await window.mujian.checkUpdate()
+    updateInfo.value = info
+    updateMessage.value = info.available ? `发现新版本 ${info.latestVersion}` : '已是最新版本'
+    await refreshUpdateState()
+  } catch (e) { updateMessage.value = errorMessage(e) }
+  finally { updateBusy.value = false }
+}
+async function downloadUpdate() {
+  if (updateBusy.value || !window.mujian?.downloadUpdate) return
+  updateBusy.value = true; updateMessage.value = '正在下载更新…'; updateProgress.value = ''
+  try {
+    const result = await window.mujian.downloadUpdate()
+    updateMessage.value = `已下载 ${result.toVersion}，可以安装`
+    updateInfo.value = null
+    await refreshUpdateState()
+    if (!updateState.value.ready) updateState.value = { ...updateState.value, ready: true, version: result.toVersion }
+  } catch (e) { updateMessage.value = errorMessage(e) }
+  finally { updateBusy.value = false; updateProgress.value = '' }
+}
+async function installUpdate() {
+  if (updateBusy.value || !window.mujian?.installUpdate) return
+  updateBusy.value = true; updateMessage.value = '正在重启并安装更新…'
+  try { await window.mujian.installUpdate() }
+  catch (e) { updateMessage.value = errorMessage(e); updateBusy.value = false }
+}
+async function rollbackUpdate() {
+  if (updateBusy.value || !window.mujian?.rollbackUpdate) return
+  updateBusy.value = true; updateMessage.value = '正在回滚到上一版本…'
+  try { await window.mujian.rollbackUpdate() }
+  catch (e) { updateMessage.value = errorMessage(e); updateBusy.value = false }
+}
 onMounted(async () => {
   window.addEventListener('click', closeMenus)
   window.addEventListener('keydown', onWorkspaceKey)
   void loadAppVersion()
+  void refreshUpdateState()
+  if (window.mujian?.onUpdateProgress) {
+    unsubscribeUpdateProgress = window.mujian.onUpdateProgress((progress) => {
+      if (progress.phase === 'download') updateProgress.value = `正在下载 ${progress.component || '更新'}（${progress.index || 1}/${progress.total || 1}）`
+      else if (progress.phase === 'downloaded') updateProgress.value = `已下载 ${progress.component || '组件'}`
+    })
+  }
   try {
     const last = localStorage.getItem('mujian:v3:last-game') || undefined
     await boot(last)
@@ -723,6 +788,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWorkspaceKey)
   if (railDebounce) window.clearTimeout(railDebounce)
   railSeq++
+  if (unsubscribeUpdateProgress) { unsubscribeUpdateProgress(); unsubscribeUpdateProgress = null }
 })
 </script>
 
@@ -896,6 +962,20 @@ onBeforeUnmount(() => {
         <p class="settings-kicker">关于</p>
         <div class="version-row"><span>版本</span><code>{{ appVersion }}</code></div>
       </div>
+      <div class="settings-group">
+        <p class="settings-kicker">更新</p>
+        <p class="update-status">{{ updateStatusText }}</p>
+        <p v-if="updateInfo?.available" class="update-note">
+          新版本 {{ updateInfo.latestVersion }} · {{ updateInfo.changedComponents.length }} 个组件 · {{ formatBytes(updateInfo.totalBytes) }}
+        </p>
+        <div class="update-actions">
+          <button v-if="desktopUpdateSupported" type="button" class="btn btn-sm btn-soft" :disabled="updateBusy" @click="checkForUpdates">{{ updateBusy ? '处理中…' : '检查更新' }}</button>
+          <button v-if="desktopUpdateSupported && updateInfo?.available" type="button" class="btn btn-sm btn-primary" :disabled="updateBusy" @click="downloadUpdate">下载更新</button>
+          <button v-if="desktopUpdateSupported && updateState.ready" type="button" class="btn btn-sm btn-primary" :disabled="updateBusy" @click="installUpdate">重启并安装</button>
+          <button v-if="desktopUpdateSupported && updateState.rollbackAvailable" type="button" class="btn btn-sm btn-soft" :disabled="updateBusy" @click="rollbackUpdate">回滚到上一版本</button>
+        </div>
+        <p v-if="!desktopUpdateSupported" class="update-note">桌面版可检查更新。</p>
+      </div>
       <template #footer><button type="button" class="btn btn-primary" @click="settingsOpen = false">完成</button></template>
     </Modal>
   </div>
@@ -965,6 +1045,9 @@ onBeforeUnmount(() => {
 .settings-kicker { color: var(--accent); font-size: 9.5px; font-weight: 700; letter-spacing: .12em; }
 .version-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 2px 1px; color: var(--text-2); font-size: 11px; }
 .version-row code { color: var(--text); font-family: var(--font-mono); font-size: 11px; }
+.update-status { margin: 0; color: var(--text-2); font-size: 11px; line-height: 1.55; }
+.update-note { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.55; }
+.update-actions { display: flex; flex-wrap: wrap; gap: 7px; }
 .color-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .color-field { display: flex; flex-direction: column; gap: 5px; padding: 10px 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
 .color-field small { color: var(--muted); font-size: 9.5px; line-height: 1.65; }

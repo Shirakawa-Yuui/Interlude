@@ -88,6 +88,10 @@ for (const out of appPaths) {
   fs.cpSync(path.join(releaseRoot, 'backend'), path.join(res, 'backend'), { recursive: true })
   fs.cpSync(path.join(projectRoot, 'src', 'mujian', 'web_dist'), path.join(res, 'web'), { recursive: true })
   fs.cpSync(path.join(projectRoot, 'assets', 'templates'), path.join(res, 'templates'), { recursive: true })
+  fs.writeFileSync(path.join(res, 'update-config.json'), JSON.stringify({
+    ...(versionInfo.update || {}),
+    channel: versionInfo.channel || 'stable',
+  }, null, 2) + '\n', 'utf8')
   // 用户入口：无控制台窗口的启动器 EXE（带图标），内部负责清理环境并启动 InterludeCore.exe。
   fs.copyFileSync(launcherExe, path.join(out, `${appName}.exe`))
   console.log('Packaged:', out)

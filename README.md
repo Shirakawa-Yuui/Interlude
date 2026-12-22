@@ -55,7 +55,7 @@ release/reader/Interlude-win32-x64/
   resources/components.json  # 本地组件哈希
 ```
 
-`release/reader/releases/stable/` 保存完整 ZIP、组件 ZIP 与 `latest.json` 清单。当前版本只生成供下个版本更新器使用的结构，客户端更新器尚未接入。
+`release/reader/releases/stable/` 保存完整 ZIP、组件 ZIP 与 `latest.json` 清单。
 
 离线重建 Electron 时，可以设置 `ELECTRON_ZIP_DIR` 指向本地 `electron-v33.4.11-win32-x64.zip` 缓存目录。
 
@@ -85,6 +85,17 @@ https://github.com/Shirakawa-Yuui/Interlude/releases/latest/download/latest.json
 5. Release 必须作为正常正式版发布（不能是 draft / pre-release），`releases/latest/download/latest.json` 才会指向它。
 
 GitHub Actions 工作流位于 `.github/workflows/release.yml`。私有仓库阶段的 Release 资产需要登录才能读取；更新器要匿名检查更新，需要在验证完成后将本仓库公开（当前仓库仍为 Private）。
+
+## 客户端更新器（V1.0.1）
+
+设置 → 更新：
+
+1. **检查更新**：读取 `releases/latest/download/latest.json`，比较版本和 `resources/components.json` 的组件哈希。
+2. **下载更新**：只下载哈希变化的组件 ZIP，核对大小和 SHA-256，保存到用户目录的 `updates/<version>/`。
+3. **重启并安装**：退出主进程后由 `apply-update.cjs` 助手备份受影响路径、解压替换组件、写入新的 `components.json` 并重新启动应用。
+4. **回滚**：更新失败或新版本 30 秒内未确认启动时自动恢复备份并重启旧版本；更新成功后设置里保留「回滚到上一版本」按钮，可手动恢复。
+
+更新助手、核心逻辑分别在 `desktop/reader/apply-update.cjs`、`desktop/reader/updater-core.cjs`；IPC 由 `main.cjs` / `preload.cjs` 暴露。组件包只替换 `resources/app`、`Interlude.exe`、`resources/update-config.json`、`resources/web`、`resources/templates`、`resources/backend/mujian-reader-server.exe` 中发生变化的部分，不触碰用户库与配置。
 
 ## 文件格式
 
