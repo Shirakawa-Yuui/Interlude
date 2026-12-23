@@ -35,7 +35,13 @@ function createUpdateService(options) {
     } catch (err) {
       throw new Error(`检查更新失败：${err && err.message || err}`)
     }
-    if (!response || !response.ok) throw new Error(`检查更新失败：HTTP ${response ? response.status : '?'}`)
+    if (!response || !response.ok) {
+      let detail = ''
+      try {
+        detail = String(await response.text()).replace(/\s+/g, ' ').trim().slice(0, 180)
+      } catch {}
+      throw new Error(`检查更新失败：HTTP ${response ? response.status : '?'}${detail ? ' — ' + detail : ''}`)
+    }
     let manifest
     try { manifest = await response.json() } catch { throw new Error('更新清单不是有效的 JSON') }
     if (!manifest || manifest.format !== 'interlude.release' || !manifest.version) throw new Error('更新清单格式不正确')

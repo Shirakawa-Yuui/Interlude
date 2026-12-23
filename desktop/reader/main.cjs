@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, shell, net: electronNet } = require('electron')
+const { app, BrowserWindow, dialog, ipcMain, shell, net: electronNet, session } = require('electron')
 const { spawn } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -351,10 +351,14 @@ app.whenReady().then(async () => {
       // 生产包不接受环境变量改写更新清单地址（开发模式仍可用于本地联调）。
       const manifestOverride = app.isPackaged ? '' : (process.env.MUJIAN_UPDATE_MANIFEST_URL || '')
       const manifestUrl = manifestOverride || `https://github.com/${repository}/releases/latest/download/${updateConfig.manifest_asset || 'latest.json'}`
+      // The app's renderer session may hold a stale cache/cookie for GitHub's
+      // redirect target. Update checks use a non-persistent session with no
+      // cache and omit credentials instead of reusing that state.
+      const updateSession = session.fromPartition('interlude:update-check', { cache: false })
       updateService = createUpdateService({
         currentVersion: app.getVersion(),
         manifestUrl,
-        fetchImpl: (url, init) => electronNet.fetch(url, init),
+        fetchImpl: (url, init) => updateSession.fetch(url, { ...init, cache: 'no-store', credentials: 'omit' }),
       })
     } catch (e) { dbg('update service init failed: ' + (e && e.stack || e)) }
   }
