@@ -49,8 +49,7 @@ CREATE TABLE IF NOT EXISTS game_catalog (
 CREATE TABLE IF NOT EXISTS line_directory (
     line_uid TEXT PRIMARY KEY,
     game_id TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_line_directory_game ON line_directory(game_id);
+) WITHOUT ROWID;
 
 -- 原始上下文行：每个作品/源文件只存一份压缩后的「行号 → 原文」，
 -- 单句详情按 source_line_start/end ±5 行重建，避免把窗口重复写进每条 lines。

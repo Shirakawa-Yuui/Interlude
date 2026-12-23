@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -20,7 +21,7 @@ from fastapi.testclient import TestClient
 from mujian.package_files import compress_jsonl, filter_jsonl_by_scene, read_jsonl, resolve_jsonl_path, write_jsonl
 from mujian.package_validator import validate_package_dir
 from mujian.server.app import create_app
-from mujian.server.storage_optimize import PACKAGE_GZIP_FLAG, RAW_CONTEXT_FLAG
+from mujian.server.storage_optimize import COMPACT_STORAGE_FLAG, PACKAGE_GZIP_FLAG, RAW_CONTEXT_FLAG
 
 RAW_LINES = ["RAW-A", "", "RAW-C", "RAW-D"]
 RAW_CONTEXT = [{"line_no": i, "text": text} for i, text in enumerate(RAW_LINES, 1)]
@@ -211,6 +212,65 @@ class StorageOptimizationTests(unittest.TestCase):
         self.assertTrue((pkg2 / "line_uid_map.jsonl.gz").is_file())
         detail2 = client2.get("/api/lines/L1_dddddd").json()
         self.assertEqual(detail2["line"]["raw_context"], RAW_CONTEXT)
+
+    def test_compact_storage_migrates_old_directory_and_zlib_analysis_cache(self):
+        app = _make_app(self.base, self.data)
+        self.assertEqual(app.state.startup_info["errors"], [])
+        shared = sqlite3.connect(self.data / "mujian.sqlite3")
+        try:
+            self.assertEqual(shared.execute("SELECT value FROM meta WHERE key=?", (COMPACT_STORAGE_FLAG,)).fetchone()[0], "1")
+            directory = shared.execute("SELECT sql FROM sqlite_master WHERE name='line_directory'").fetchone()[0]
+            self.assertIn("WITHOUT ROWID", directory.upper())
+            self.assertEqual(shared.execute("SELECT count(*) FROM sqlite_master WHERE name='idx_line_directory_game'").fetchone()[0], 0)
+            rows = shared.execute("SELECT line_uid,game_id FROM line_directory").fetchall()
+            shared.execute("DROP TABLE line_directory")
+            shared.execute("CREATE TABLE line_directory (line_uid TEXT PRIMARY KEY, game_id TEXT NOT NULL)")
+            shared.executemany("INSERT INTO line_directory(line_uid,game_id) VALUES (?,?)", rows)
+            shared.execute("CREATE INDEX idx_line_directory_game ON line_directory(game_id)")
+            shared.execute("DELETE FROM meta WHERE key=?", (COMPACT_STORAGE_FLAG,))
+            shared.commit()
+        finally:
+            shared.close()
+        work = sqlite3.connect(self.library / self.gid / "work.sqlite3")
+        try:
+            work.execute(
+                "INSERT INTO analysis_cache(cache_key,fingerprint,payload,updated_at) VALUES (?,?,?,?)",
+                ("old-v3", "f", '{"old": true}', "2026-01-01"),
+            )
+            work.commit()
+        finally:
+            work.close()
+
+        app2 = _make_app(self.base, self.data)
+        self.assertEqual(app2.state.startup_info["errors"], [])
+        shared = sqlite3.connect(self.data / "mujian.sqlite3")
+        try:
+            self.assertEqual(shared.execute("SELECT count(*) FROM line_directory").fetchone()[0], len(rows))
+            directory = shared.execute("SELECT sql FROM sqlite_master WHERE name='line_directory'").fetchone()[0]
+            self.assertIn("WITHOUT ROWID", directory.upper())
+            self.assertEqual(shared.execute("SELECT count(*) FROM sqlite_master WHERE name='idx_line_directory_game'").fetchone()[0], 0)
+        finally:
+            shared.close()
+        work = sqlite3.connect(self.library / self.gid / "work.sqlite3")
+        try:
+            self.assertEqual(work.execute("SELECT count(*) FROM analysis_cache").fetchone()[0], 0)
+        finally:
+            work.close()
+
+        client = TestClient(app2)
+        url = f"/api/analysis?game_id={self.gid}&scope_type=game&buckets=5"
+        first = client.get(url)
+        self.assertEqual(first.status_code, 200, first.text)
+        work = sqlite3.connect(self.library / self.gid / "work.sqlite3")
+        try:
+            kind, payload = work.execute("SELECT typeof(payload),payload FROM analysis_cache LIMIT 1").fetchone()
+            self.assertEqual(kind, "blob")
+            self.assertIn("scope", json.loads(zlib.decompress(payload).decode("utf-8")))
+        finally:
+            work.close()
+        second = client.get(url)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertTrue(second.json().get("cache_hit"))
 
 
 if __name__ == "__main__":

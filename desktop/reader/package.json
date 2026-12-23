@@ -1,7 +1,7 @@
 {
   "name": "mujian-reader",
   "productName": "幕间",
-  "version": "1.1.6",
+  "version": "1.1.7-beta1",
   "private": true,
   "description": "幕间（Interlude）桌面版",
   "main": "main.cjs",

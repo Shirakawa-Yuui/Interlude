@@ -16,6 +16,7 @@ from .work_database import work_database_path
 
 PACKAGE_GZIP_FLAG = "storage_package_gzip_v1"
 RAW_CONTEXT_FLAG = "storage_raw_context_v1"
+COMPACT_STORAGE_FLAG = "storage_compact_v2"
 
 
 def _meta_get(conn: sqlite3.Connection, key: str) -> Optional[str]:
@@ -124,6 +125,71 @@ def compact_raw_context(store: LibraryStore) -> Dict[str, Any]:
     }
 
 
+def _optimize_fts(conn: sqlite3.Connection) -> None:
+    """Merge/FTS segments and drop tombstones left by deleted chapters/imports."""
+    try:
+        conn.execute("INSERT INTO lines_fts(lines_fts) VALUES('optimize')")
+    except sqlite3.OperationalError:
+        pass
+
+
+def _compact_line_directory(shared: sqlite3.Connection) -> None:
+    row = shared.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='line_directory'"
+    ).fetchone()
+    if row and "WITHOUT ROWID" not in str(row[0]).upper():
+        shared.execute("DROP TABLE IF EXISTS line_directory_compact_tmp")
+        shared.execute(
+            "CREATE TABLE line_directory_compact_tmp (line_uid TEXT PRIMARY KEY, game_id TEXT NOT NULL) WITHOUT ROWID"
+        )
+        shared.execute(
+            "INSERT OR IGNORE INTO line_directory_compact_tmp(line_uid,game_id) "
+            "SELECT line_uid,game_id FROM line_directory"
+        )
+        shared.execute("DROP TABLE line_directory")
+        shared.execute("ALTER TABLE line_directory_compact_tmp RENAME TO line_directory")
+    shared.execute("DROP INDEX IF EXISTS idx_line_directory_game")
+
+
+def compact_library_storage(store: LibraryStore) -> Dict[str, Any]:
+    """One-shot v1.1.7 cleanup: FTS optimize, compressed-cache reset, compact directory, vacuum."""
+    if not store.work_enabled or store.library_root is None:
+        return {"skipped": True, "reason": "not-work-v2"}
+    shared = store.shared
+    _optimize_fts(shared)
+    _compact_line_directory(shared)
+    # The cache format moved to zlib (CACHE_VERSION v4z); old v3 JSON rows are dead weight.
+    shared.execute("DELETE FROM analysis_cache")
+    store.commit()
+    reclaimed = 0
+    games = 0
+    vacuum_errors: list[str] = []
+    for gid in store.game_ids():
+        try:
+            conn = store.for_game(gid)
+        except WorkDatabaseUnavailable:
+            continue
+        _optimize_fts(conn)
+        conn.execute("DELETE FROM analysis_cache")
+        store.commit()
+        games += 1
+        path = work_database_path(store.library_root, gid)
+        store.close_game(gid)
+        try:
+            reclaimed += _vacuum_file(path)
+        except sqlite3.Error as exc:
+            vacuum_errors.append(f"{gid}: {exc}")
+    try:
+        shared.execute("VACUUM")
+    except sqlite3.Error as exc:
+        vacuum_errors.append(f"shared: {exc}")
+    if vacuum_errors:
+        raise RuntimeError("compact vacuum failed: " + "; ".join(vacuum_errors))
+    _meta_set(shared, COMPACT_STORAGE_FLAG, "1")
+    store.commit()
+    return {"games": games, "reclaimed_bytes": reclaimed}
+
+
 def optimize_library_storage(store: LibraryStore) -> Dict[str, Any]:
     """启动维护入口；两项各只执行一次，已完成后几乎零开销。"""
     if not store.work_enabled:
@@ -133,4 +199,6 @@ def optimize_library_storage(store: LibraryStore) -> Dict[str, Any]:
         out["packages"] = compress_library_packages(store)
     if _meta_get(store.shared, RAW_CONTEXT_FLAG) != "1":
         out["raw_context"] = compact_raw_context(store)
+    if _meta_get(store.shared, COMPACT_STORAGE_FLAG) != "1":
+        out["compact"] = compact_library_storage(store)
     return out

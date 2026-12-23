@@ -5,12 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import zlib
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .analytics import ScopeError, analysis_payload
 from .db import utcnow
 
-CACHE_VERSION = "v3"
+CACHE_VERSION = "v4z"
+
+
+def _decode_payload(value: Any) -> Dict[str, Any]:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        value = zlib.decompress(bytes(value)).decode("utf-8")
+    return json.loads(value)
 
 
 def _scope_descriptor(conn: sqlite3.Connection, game_id: str, scope_type: str, scope_id: Optional[str]) -> Optional[Tuple[str, str, str, List[Any]]]:
@@ -103,7 +110,7 @@ def cached_analysis_payload(conn: sqlite3.Connection, game_id: str, scope_type: 
         key = f"{meta['key']}|{int(requested_buckets)}"
         row = conn.execute("SELECT fingerprint, payload FROM analysis_cache WHERE cache_key=?", (key,)).fetchone()
         if row and row["fingerprint"] == meta["fingerprint"]:
-            payload = json.loads(row["payload"])
+            payload = _decode_payload(row["payload"])
             payload["cache_hit"] = True
             return payload
     # 指纹失败（例如自定义场景锚点已失效）时交由原逻辑给出明确 ScopeError。
@@ -114,6 +121,6 @@ def cached_analysis_payload(conn: sqlite3.Connection, game_id: str, scope_type: 
         conn.execute(
             """INSERT INTO analysis_cache(cache_key, fingerprint, payload, updated_at) VALUES (?,?,?,?)
                ON CONFLICT(cache_key) DO UPDATE SET fingerprint=excluded.fingerprint, payload=excluded.payload, updated_at=excluded.updated_at""",
-            (key, meta["fingerprint"], json.dumps(payload, ensure_ascii=False), now),
+            (key, meta["fingerprint"], zlib.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8"), 6), now),
         )
     return payload
