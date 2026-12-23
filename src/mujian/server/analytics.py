@@ -33,10 +33,12 @@ def _rows(conn: sqlite3.Connection, sql: str, params: Sequence[Any] = ()) -> Lis
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
-def _line_scope_query(conn: sqlite3.Connection, where: str, params: Sequence[Any]) -> List[Dict[str, Any]]:
+def _line_scope_query(
+    conn: sqlite3.Connection, where: str, params: Sequence[Any], columns: str = "*"
+) -> List[Dict[str, Any]]:
     return _rows(
         conn,
-        "SELECT * FROM lines WHERE " + where + " ORDER BY gidx ASC, id ASC",
+        f"SELECT {columns} FROM lines WHERE " + where + " ORDER BY gidx ASC, id ASC",
         params,
     )
 
@@ -46,27 +48,28 @@ def resolve_scope(
     game_id: str,
     scope_type: str,
     scope_id: Optional[str] = None,
+    columns: str = "*",
 ) -> Scope:
     scope_type = (scope_type or "game").lower()
     game = conn.execute("SELECT * FROM games WHERE id=?", (game_id,)).fetchone()
     if not game:
         raise ScopeError(f"作品不存在：{game_id}")
     if scope_type == "game":
-        lines = _line_scope_query(conn, "game_id=?", (game_id,))
+        lines = _line_scope_query(conn, "game_id=?", (game_id,), columns)
         return Scope("game", game_id, game_id, str(game["display_name"]), lines)
     if scope_type == "route":
         rid = scope_id or ""
         row = conn.execute("SELECT * FROM routes WHERE id=? AND game_id=?", (rid, game_id)).fetchone()
         if not row:
             raise ScopeError(f"路线不存在：{rid}")
-        lines = _line_scope_query(conn, "game_id=? AND route_id=?", (game_id, rid))
+        lines = _line_scope_query(conn, "game_id=? AND route_id=?", (game_id, rid), columns)
         return Scope("route", rid, game_id, str(row["name"]), lines)
     if scope_type == "scene":
         sid = scope_id or ""
         row = conn.execute("SELECT * FROM scenes WHERE id=? AND game_id=?", (sid, game_id)).fetchone()
         if not row:
             raise ScopeError(f"章节不存在：{sid}")
-        lines = _line_scope_query(conn, "game_id=? AND scene_id=?", (game_id, sid))
+        lines = _line_scope_query(conn, "game_id=? AND scene_id=?", (game_id, sid), columns)
         return Scope("scene", sid, game_id, str(row["name"]), lines)
     if scope_type == "chapters":
         ids = list(dict.fromkeys(x for x in (scope_id or "").split(",") if x))
@@ -79,7 +82,7 @@ def resolve_scope(
         ordered = sorted(rows, key=lambda r: (int(r["ord"]), str(r["id"])))
         oids = [str(r["id"]) for r in ordered]
         marks = ",".join("?" for _ in oids)
-        lines = _line_scope_query(conn, f"game_id=? AND scene_id IN ({marks})", [game_id, *oids])
+        lines = _line_scope_query(conn, f"game_id=? AND scene_id IN ({marks})", [game_id, *oids], columns)
         names = [str(r["name"]) for r in ordered]
         title = f"已选 {len(oids)} 章：" + "、".join(names[:4]) + ("…" if len(names) > 4 else "")
         return Scope("chapters", ",".join(oids), game_id, title, lines)
@@ -108,15 +111,17 @@ def resolve_scope(
                 conn,
                 "game_id=? AND gidx>=? AND gidx<?",
                 (game_id, int(start["gidx"]), int(end["gidx"])),
+                columns,
             )
         elif str(scene.get("end_scope") or "scene") == "game":
-            lines = _line_scope_query(conn, "game_id=? AND gidx>=?", (game_id, int(start["gidx"])))
+            lines = _line_scope_query(conn, "game_id=? AND gidx>=?", (game_id, int(start["gidx"])), columns)
         else:
             # 默认到起点所在章节末尾。
             lines = _line_scope_query(
                 conn,
                 "game_id=? AND scene_id=? AND gidx>=?",
                 (game_id, start["scene_id"], int(start["gidx"])),
+                columns,
             )
         return Scope("custom_scene", sid, game_id, str(scene["name"]), lines, scene)
     raise ScopeError(f"未知的 Scope 类型：{scope_type}")
@@ -192,34 +197,11 @@ def _bucket_and_sliding(
     wanted = max(1, int(requested_buckets or 10))
     effective = min(wanted, n)
     buckets: List[Dict[str, Any]] = []
-    bucket_of_index: List[int] = []
-    for i, line in enumerate(lines):
-        bi = min(effective - 1, i * effective // n)
-        bucket_of_index.append(bi)
+    # Precompute each bucket's index range once; the old code rebuilt a full
+    # index list once per bucket (O(effective * n)).
     for bi in range(effective):
-        indexes = [i for i, b in enumerate(bucket_of_index) if b == bi]
-        by_char: Dict[str, Dict[str, Any]] = {}
-        total_lines = 0
-        total_chars = 0
-        if indexes:
-            for i in indexes:
-                line = lines[i]
-                sid = str(line["speaker_id"])
-                c = by_char.get(sid)
-                if c is None:
-                    c = {
-                        "line_count": 0, "char_count": 0, "first_line_uid": line["line_uid"],
-                        "last_line_uid": line["line_uid"], "first_index": i, "last_index": i,
-                    }
-                    by_char[sid] = c
-                c["line_count"] += 1
-                c["char_count"] += int(line.get("char_count") or 0)
-                c["last_line_uid"] = line["line_uid"]
-                c["last_index"] = i
-                total_lines += 1
-                total_chars += int(line.get("char_count") or 0)
-        first_idx = indexes[0] if indexes else 0
-        last_idx = indexes[-1] if indexes else 0
+        first_idx = (bi * n + effective - 1) // effective
+        last_idx = ((bi + 1) * n + effective - 1) // effective - 1
         buckets.append(
             {
                 "index": bi,
@@ -231,11 +213,29 @@ def _bucket_and_sliding(
                 "end_gidx": int(lines[last_idx]["gidx"]),
                 "start_line_uid": lines[first_idx]["line_uid"],
                 "end_line_uid": lines[last_idx]["line_uid"],
-                "line_count": total_lines,
-                "char_count": total_chars,
-                "by_character": by_char,
+                "line_count": 0,
+                "char_count": 0,
+                "by_character": {},
             }
         )
+    for i, line in enumerate(lines):
+        bi = min(effective - 1, i * effective // n)
+        bucket = buckets[bi]
+        sid = str(line["speaker_id"])
+        by_char = bucket["by_character"]
+        c = by_char.get(sid)
+        if c is None:
+            c = {
+                "line_count": 0, "char_count": 0, "first_line_uid": line["line_uid"],
+                "last_line_uid": line["line_uid"], "first_index": i, "last_index": i,
+            }
+            by_char[sid] = c
+        c["line_count"] += 1
+        c["char_count"] += int(line.get("char_count") or 0)
+        c["last_line_uid"] = line["line_uid"]
+        c["last_index"] = i
+        bucket["line_count"] += 1
+        bucket["char_count"] += int(line.get("char_count") or 0)
 
     # 滑动窗口：约 20 个窗口宽、步长为半窗，最多约 40 个点。
     window = max(3, math.ceil(n / 20))
@@ -345,45 +345,62 @@ def _peaks(lines: Sequence[Dict[str, Any]], speaker_ids: Sequence[str]) -> Tuple
     window = max(1, math.ceil(n / 10))
     densest: Dict[str, Any] = {}
     streaks: Dict[str, Any] = {}
+    # Collect occurrence positions and streaks in one pass instead of scanning
+    # the whole line array once per speaker (O(speakers * lines)).
+    positions: Dict[str, List[int]] = {}
+    run_sid: Optional[str] = None
+    run_start = 0
+    best_runs: Dict[str, Tuple[int, int]] = {}
+    for i, line in enumerate(lines):
+        sid = str(line["speaker_id"])
+        positions.setdefault(sid, []).append(i)
+        if run_sid is None:
+            run_sid, run_start = sid, i
+        elif sid != run_sid:
+            old = best_runs.get(run_sid)
+            if old is None or i - run_start > old[1] - old[0]:
+                best_runs[run_sid] = (run_start, i)
+            run_sid, run_start = sid, i
+    if run_sid is not None:
+        old = best_runs.get(run_sid)
+        if old is None or n - run_start > old[1] - old[0]:
+            best_runs[run_sid] = (run_start, n)
     for cid in speaker_ids:
-        flags = [1 if str(x["speaker_id"]) == cid else 0 for x in lines]
-        prefix = [0]
-        for v in flags:
-            prefix.append(prefix[-1] + v)
-        best_count = -1
-        best_start = 0
-        for start in range(0, n - window + 1):
-            count = prefix[start + window] - prefix[start]
-            if count > best_count:
-                best_count = count
-                best_start = start
-        if best_count > 0:
-            end_i = min(n - 1, best_start + window - 1)
-            densest[cid] = {
-                "line_count": best_count,
-                "window_size": window,
-                "start_index": best_start,
-                "end_index": end_i,
-                "start_line_uid": lines[best_start]["line_uid"],
-                "end_line_uid": lines[end_i]["line_uid"],
-                "start_gidx": int(lines[best_start]["gidx"]),
-                "end_gidx": int(lines[end_i]["gidx"]),
-                "start_percent": round(best_start / n * 100, 3),
-                "end_percent": round((best_start + window) / n * 100, 3),
-            }
-        run_start: Optional[int] = None
-        best_run = (0, 0)
-        for i, is_char in enumerate(flags + [0]):
-            if is_char and run_start is None:
-                run_start = i
-            if not is_char and run_start is not None:
-                if i - run_start > best_run[1] - best_run[0]:
-                    best_run = (run_start, i)
-                run_start = None
-        if best_run[1] > best_run[0]:
-            s, e = best_run[0], best_run[1] - 1
+        pos = positions.get(cid)
+        if pos:
+            # Sliding window over one speaker's positions. For a fixed last
+            # occurrence, the earliest window is the leftmost valid start;
+            # ties therefore keep the same first start as the old scan.
+            left = 0
+            best_count = 0
+            best_start = 0
+            for right, p in enumerate(pos):
+                while p - pos[left] >= window:
+                    left += 1
+                count = right - left + 1
+                start = max(0, p - window + 1)
+                if count > best_count or (count == best_count and start < best_start):
+                    best_count = count
+                    best_start = start
+            if best_count > 0:
+                end_i = min(n - 1, best_start + window - 1)
+                densest[cid] = {
+                    "line_count": best_count,
+                    "window_size": window,
+                    "start_index": best_start,
+                    "end_index": end_i,
+                    "start_line_uid": lines[best_start]["line_uid"],
+                    "end_line_uid": lines[end_i]["line_uid"],
+                    "start_gidx": int(lines[best_start]["gidx"]),
+                    "end_gidx": int(lines[end_i]["gidx"]),
+                    "start_percent": round(best_start / n * 100, 3),
+                    "end_percent": round((best_start + window) / n * 100, 3),
+                }
+        run = best_runs.get(cid)
+        if run and run[1] > run[0]:
+            s, e = run[0], run[1] - 1
             streaks[cid] = {
-                "line_count": best_run[1] - best_run[0],
+                "line_count": run[1] - run[0],
                 "start_index": s,
                 "end_index": e,
                 "start_line_uid": lines[s]["line_uid"],
@@ -405,7 +422,10 @@ def analysis_payload(
     scope_id: Optional[str],
     requested_buckets: int = 10,
 ) -> Dict[str, Any]:
-    scope = resolve_scope(conn, game_id, scope_type, scope_id)
+    scope = resolve_scope(
+        conn, game_id, scope_type, scope_id,
+        columns="speaker_id, char_count, gidx, line_uid, kind",
+    )
     lines = scope.lines
     n = len(lines)
     requested = max(1, int(requested_buckets or 10))
