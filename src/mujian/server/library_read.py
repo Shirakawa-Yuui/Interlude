@@ -22,7 +22,7 @@ def library_tree(conn: sqlite3.Connection) -> Dict[str, Any]:
     """一次性返回书架所需的轻量作品摘要（不包含章节、角色、书签等大对象）。"""
     rows = conn.execute(
         """
-        SELECT g.id, g.display_name, g.developer, g.protagonist_name, g.is_pinned, g.created_at, g.updated_at,
+        SELECT g.id, g.display_name, g.developer, g.protagonist_name, g.is_pinned, g.pin_order, g.created_at, g.updated_at,
                COALESCE(c.line_count, 0) AS line_count,
                COALESCE(c.char_count, 0) AS char_count,
                COALESCE(c.chapter_count, 0) AS chapter_count,
@@ -296,9 +296,11 @@ def rail_scenes(
         for gid in sorted(by_game, key=lambda g: games.get(g, "").casefold()):
             group = sorted(by_game[gid], key=lambda r: str(r.get("updated_at") or ""), reverse=True)
             rows.extend(group)
-    if sort != "work":
-        # 置顶永远优先，其余保持所选排序的稳定次序。
-        rows.sort(key=lambda r: -int(r.get("pinned") or 0))
+    # 置顶永远优先；已置顶项按自定义顺序排，没有自定义顺序时保留所选排序的稳定次序。
+    rows.sort(key=lambda r: (
+        0 if int(r.get("pinned") or 0) else 1,
+        int(r.get("pin_order") or 0) if int(r.get("pinned") or 0) else 0,
+    ))
     total = len(rows)
     start = max(0, offset)
     end = min(total, start + max(1, min(100, limit)))
@@ -329,12 +331,13 @@ def rail_bookmarks(
         where = """WHERE (b.note LIKE ? ESCAPE '\\' OR b.folder LIKE ? ESCAPE '\\' OR b.tags LIKE ? ESCAPE '\\'
                     OR COALESCE(l.text,'') LIKE ? ESCAPE '\\' OR COALESCE(b.fallback,'') LIKE ? ESCAPE '\\')"""
         params = [n, n, n, n, n]
+    pin_prefix = "b.pinned DESC, CASE WHEN b.pinned=1 THEN b.pin_order ELSE 0 END ASC, "
     order_map = {
-        "name-asc": "b.pinned DESC, COALESCE(l.text, b.fallback, '') COLLATE NOCASE ASC, b.id",
-        "name-desc": "b.pinned DESC, COALESCE(l.text, b.fallback, '') COLLATE NOCASE DESC, b.id",
-        "updated-desc": "b.pinned DESC, b.updated_at DESC, b.id",
-        "created-desc": "b.pinned DESC, b.created_at DESC, b.id",
-        "work": "b.pinned DESC, COALESCE(g.display_name,'') COLLATE NOCASE ASC, b.created_at DESC, b.id",
+        "name-asc": pin_prefix + "COALESCE(l.text, b.fallback, '') COLLATE NOCASE ASC, b.id",
+        "name-desc": pin_prefix + "COALESCE(l.text, b.fallback, '') COLLATE NOCASE DESC, b.id",
+        "updated-desc": pin_prefix + "b.updated_at DESC, b.id",
+        "created-desc": pin_prefix + "b.created_at DESC, b.id",
+        "work": pin_prefix + "COALESCE(g.display_name,'') COLLATE NOCASE ASC, b.created_at DESC, b.id",
     }
     order = order_map.get(sort, order_map["work"])
     base = """FROM bookmarks b
@@ -377,6 +380,7 @@ def rail_bookmarks(
             "fallback": _jload(d.get("fallback"), None),
             "anchor_status": "pending" if not line else (d.get("anchor_status") or "ok"),
             "pinned": bool(d.get("pinned")),
+            "pin_order": int(d.get("pin_order") or 0),
             "created_at": d["created_at"], "updated_at": d["updated_at"], "line": line,
             "member_scenes": [],
         })
@@ -430,7 +434,10 @@ def _rail_bookmarks_v2(
     else:
         rows.sort(key=lambda b: str(b.get("created_at") or ""), reverse=True)
         rows.sort(key=lambda b: game_names.get(str(b.get("game_id")), "").casefold())
-    rows.sort(key=lambda b: 1 if b.get("pinned") else 0, reverse=True)
+    rows.sort(key=lambda b: (
+        0 if b.get("pinned") else 1,
+        int(b.get("pin_order") or 0) if b.get("pinned") else 0,
+    ))
 
     total = len(rows)
     start = max(0, offset)
@@ -447,6 +454,7 @@ def _rail_bookmarks_v2(
             "fallback": _jload(d.get("fallback"), None),
             "anchor_status": "pending" if not line else (d.get("anchor_status") or "ok"),
             "pinned": bool(d.get("pinned")),
+            "pin_order": int(d.get("pin_order") or 0),
             "created_at": d["created_at"], "updated_at": d["updated_at"], "line": line,
             "member_scenes": [],
         })

@@ -74,6 +74,7 @@ export interface CharacterData {
   is_special: boolean
   is_favorite: boolean
   is_pinned: boolean
+  pin_order?: number | null
   color_custom?: boolean
   note: string
   description: string
@@ -131,6 +132,7 @@ export interface BuiltScene {
   first_line_uid: string | null
   last_line_uid: string | null
   is_pinned?: number | boolean
+  pin_order?: number | null
   created_at?: string | null
   updated_at?: string | null
   progress_line_uid?: string | null
@@ -180,6 +182,7 @@ export interface GameTreeItem {
   chapter_count: number
   character_count?: number
   is_pinned?: number | boolean
+  pin_order?: number | null
   created_at: string
   updated_at: string
 }
@@ -257,6 +260,7 @@ export interface BookmarkItem extends BookmarkBrief {
   fallback?: Record<string, any> | null
   anchor_status: string
   pinned: boolean
+  pin_order?: number | null
   created_at: string
   updated_at: string
   line: LineData | null
@@ -289,6 +293,7 @@ export interface CustomScene {
   tags: string[]
   color: string
   pinned: boolean
+  pin_order?: number | null
   start_line_uid: string
   start_scene_id?: string | null
   end_line_uid?: string | null

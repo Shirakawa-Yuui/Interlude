@@ -30,6 +30,7 @@ const emit = defineEmits<{
   (e: 'scene-click', scene: CustomScene): void
   (e: 'bookmark-click', bookmark: BookmarkItem): void
   (e: 'changed'): void
+  (e: 'reorder-pins', payload: { kind: 'scene' | 'bookmark'; ids: string[] }): void
 }>()
 
 const tab = computed<Tab>({ get: () => props.tab, set: (v) => emit('update:tab', v) })
@@ -66,9 +67,15 @@ const sortOptions: Array<{ value: SortMode; label: string }> = [
 const gameNames = computed(() => Object.fromEntries(props.games.map((g) => [g.id, g.display_name])))
 
 interface SceneGroup { key: string; gameId: string; name: string; scenes: CustomScene[]; pinnedGroup?: boolean }
+type RailPinKind = 'scene' | 'bookmark'
+const pinDrag = ref<{ kind: RailPinKind; id: string } | null>(null)
+const pinDrop = ref<{ id: string; half: 'before' | 'after' } | null>(null)
+function sortPinnedItems<T extends { pin_order?: number | null }>(items: T[]): T[] {
+  return [...items].sort((a, b) => Number(a.pin_order || 0) - Number(b.pin_order || 0))
+}
 const sceneGroups = computed<SceneGroup[]>(() => {
   const sections: SceneGroup[] = []
-  const pinned = props.scenes.filter((sc) => sc.pinned)
+  const pinned = sortPinnedItems(props.scenes.filter((sc) => sc.pinned))
   if (pinned.length) sections.push({ key: 'pinned', gameId: '', name: '置顶', scenes: pinned, pinnedGroup: true })
   const groups = new Map<string, SceneGroup>()
   for (const sc of props.scenes.filter((x) => !x.pinned)) {
@@ -81,7 +88,7 @@ const sceneGroups = computed<SceneGroup[]>(() => {
 interface BookmarkGroup { key: string; gameId: string; name: string; bookmarks: BookmarkItem[]; pinnedGroup?: boolean }
 const bookmarkGroups = computed<BookmarkGroup[]>(() => {
   const sections: BookmarkGroup[] = []
-  const pinned = props.bookmarks.filter((bm) => bm.pinned)
+  const pinned = sortPinnedItems(props.bookmarks.filter((bm) => bm.pinned))
   if (pinned.length) sections.push({ key: 'pinned', gameId: '', name: '置顶', bookmarks: pinned, pinnedGroup: true })
   const groups = new Map<string, BookmarkGroup>()
   for (const bm of props.bookmarks.filter((x) => !x.pinned)) {
@@ -97,6 +104,61 @@ const empty = computed(() => !props.loading && !loadedCount.value)
 function switchTab(t: Tab) { tab.value = t; sortOpen.value = false }
 function chooseSort(m: SortMode) { sortMode.value = m; sortOpen.value = false }
 function clearQuery() { query.value = '' }
+function rowDropHalf(kind: RailPinKind, id: string): 'before' | 'after' | null {
+  const drop = pinDrop.value
+  return pinDrag.value?.kind === kind && drop?.id === id ? drop.half : null
+}
+function pinnedRailIds(kind: RailPinKind): string[] {
+  if (kind === 'scene') {
+    return sortPinnedItems(props.scenes.filter((sc) => sc.pinned)).map((item) => item.id)
+  }
+  return sortPinnedItems(props.bookmarks.filter((bm) => bm.pinned)).map((item) => item.id)
+}
+function onPinDragStart(kind: RailPinKind, id: string, pinned: boolean, e: DragEvent) {
+  if (!pinned || props.query.trim()) { e.preventDefault(); return }
+  pinDrag.value = { kind, id }
+  pinDrop.value = null
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/plain', id)
+  }
+}
+function onPinDragOver(kind: RailPinKind, id: string, pinned: boolean, e: DragEvent) {
+  const drag = pinDrag.value
+  if (!drag || drag.kind !== kind || !pinned || drag.id === id) {
+    if (pinDrop.value?.id === id) pinDrop.value = null
+    return
+  }
+  e.preventDefault()
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  pinDrop.value = { id, half: e.clientY < rect.top + rect.height / 2 ? 'before' : 'after' }
+  if (e.dataTransfer) {
+    try { e.dataTransfer.dropEffect = 'move' } catch {}
+  }
+}
+function onPinDragLeave(kind: RailPinKind, id: string, e: DragEvent) {
+  const el = e.currentTarget as HTMLElement
+  if (pinDrag.value?.kind === kind && pinDrop.value?.id === id && !el.contains(e.relatedTarget as Node | null)) pinDrop.value = null
+}
+function onPinDrop(kind: RailPinKind, id: string, pinned: boolean, e: DragEvent) {
+  const drag = pinDrag.value
+  const half = rowDropHalf(kind, id)
+  if (!drag || drag.kind !== kind || drag.id === id || !pinned || !half) return
+  e.preventDefault()
+  e.stopPropagation()
+  const current = pinnedRailIds(kind)
+  const without = current.filter((itemId) => itemId !== drag.id)
+  const targetIndex = without.indexOf(id)
+  if (targetIndex < 0) { onPinDragEnd(); return }
+  const next = [...without]
+  next.splice(targetIndex + (half === 'after' ? 1 : 0), 0, drag.id)
+  onPinDragEnd()
+  if (next.join('\u0000') !== current.join('\u0000')) emit('reorder-pins', { kind, ids: next })
+}
+function onPinDragEnd() {
+  pinDrag.value = null
+  pinDrop.value = null
+}
 function onRailScroll(e: Event) {
   const el = e.target as HTMLElement
   if (el.scrollTop + el.clientHeight >= el.scrollHeight - 180 && props.hasMore && !props.loading) emit('load-more')
@@ -187,7 +249,13 @@ async function togglePinBookmark(bm: BookmarkItem) {
             <span class="truncate">{{ g.name }}</span><small>{{ g.scenes.length }}</small>
           </div>
           <template v-if="!isCollapsed(collapseKey('scene', g.key))">
-          <div v-for="sc in g.scenes" :key="sc.id" class="scene-item" :class="{ 'is-invalid': !sc.valid, 'is-pinned': sc.pinned }" :style="{ '--scene-color': sc.color }">
+          <div v-for="sc in g.scenes" :key="sc.id" class="scene-item"
+            :class="{ 'is-invalid': !sc.valid, 'is-pinned': sc.pinned, 'is-drop-before': rowDropHalf('scene', sc.id) === 'before', 'is-drop-after': rowDropHalf('scene', sc.id) === 'after' }"
+            :style="{ '--scene-color': sc.color }"
+            :draggable="sc.pinned && !query.trim()"
+            @dragstart="onPinDragStart('scene', sc.id, sc.pinned, $event)" @dragend="onPinDragEnd"
+            @dragover="onPinDragOver('scene', sc.id, sc.pinned, $event)" @dragleave="onPinDragLeave('scene', sc.id, $event)" @drop="onPinDrop('scene', sc.id, sc.pinned, $event)"
+          >
             <button type="button" class="item-main" :title="`跳到「${sc.name}」起点\n${sc.range_label}`" @click="emit('scene-click', sc)">
               <span class="scene-bar" />
               <span class="scene-copy">
@@ -201,6 +269,7 @@ async function togglePinBookmark(bm: BookmarkItem) {
               <button type="button" class="icon-btn sm" :title="sc.pinned ? '取消置顶' : '置顶'" aria-label="置顶场景" @click.stop="togglePin(sc)"><Pin :size="12" /></button>
               <button type="button" class="icon-btn sm danger" title="删除场景" aria-label="删除场景" @click.stop="removeScene(sc)"><Trash2 :size="12" /></button>
             </div>
+            <span v-if="rowDropHalf('scene', sc.id)" class="pin-drop-line" :class="rowDropHalf('scene', sc.id)" aria-hidden="true" />
           </div>
           </template>
         </template>
@@ -214,7 +283,12 @@ async function togglePinBookmark(bm: BookmarkItem) {
             <span class="truncate">{{ g.name }}</span><small>{{ g.bookmarks.length }}</small>
           </div>
           <template v-if="!isCollapsed(collapseKey('bookmark', g.key))">
-          <div v-for="bm in g.bookmarks" :key="bm.id" class="bookmark-item" :class="{ 'is-pending': !bm.line || bm.anchor_status === 'pending', 'is-pinned': bm.pinned }">
+          <div v-for="bm in g.bookmarks" :key="bm.id" class="bookmark-item"
+            :class="{ 'is-pending': !bm.line || bm.anchor_status === 'pending', 'is-pinned': bm.pinned, 'is-drop-before': rowDropHalf('bookmark', bm.id) === 'before', 'is-drop-after': rowDropHalf('bookmark', bm.id) === 'after' }"
+            :draggable="bm.pinned && !query.trim()"
+            @dragstart="onPinDragStart('bookmark', bm.id, bm.pinned, $event)" @dragend="onPinDragEnd"
+            @dragover="onPinDragOver('bookmark', bm.id, bm.pinned, $event)" @dragleave="onPinDragLeave('bookmark', bm.id, $event)" @drop="onPinDrop('bookmark', bm.id, bm.pinned, $event)"
+          >
             <button type="button" class="item-main" :title="bm.line ? '跳到收藏的台词' : '锚点待确认'" @click="emit('bookmark-click', bm)">
               <span class="bookmark-mark"><Bookmark :size="12" /></span>
               <span v-if="bm.pinned" class="bookmark-pinned" title="置顶书签"><Pin :size="11" fill="currentColor" /></span>
@@ -229,6 +303,7 @@ async function togglePinBookmark(bm: BookmarkItem) {
               <button type="button" class="icon-btn sm" :title="bm.pinned ? '取消置顶' : '置顶书签'" aria-label="置顶书签" @click.stop="togglePinBookmark(bm)"><Pin :size="12" /></button>
               <button type="button" class="icon-btn sm danger" title="移除书签" aria-label="移除书签" @click.stop="removeBookmark(bm)"><Trash2 :size="12" /></button>
             </div>
+            <span v-if="rowDropHalf('bookmark', bm.id)" class="pin-drop-line" :class="rowDropHalf('bookmark', bm.id)" aria-hidden="true" />
           </div>
           </template>
         </template>
@@ -287,6 +362,9 @@ async function togglePinBookmark(bm: BookmarkItem) {
 .work-dot.bookmark-dot { background: var(--success); }
 .work-group small { margin-left: auto; color: var(--faint); font-size: 8.5px; font-weight: 400; }
 .scene-item, .bookmark-item { position: relative; display: flex; align-items: stretch; border-radius: 6px; transition: background .15s; }
+.pin-drop-line { position: absolute; z-index: 8; left: 5px; right: 5px; height: 9px; display: block; pointer-events: none; background: var(--accent); clip-path: polygon(0 50%, 8px 0, 8px 40%, 100% 40%, 100% 60%, 8px 60%, 8px 100%); }
+.pin-drop-line.before { top: -4px; }
+.pin-drop-line.after { bottom: -4px; }
 .scene-item:hover, .bookmark-item:hover { background: var(--surface-2); }
 .scene-item.is-invalid { opacity: .65; }
 .item-main { flex: 1; min-width: 0; display: flex; align-items: stretch; gap: 0; padding: 7px 4px 7px 2px; border: 0; border-radius: 6px; background: transparent; text-align: left; }

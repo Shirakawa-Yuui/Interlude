@@ -556,6 +556,64 @@ def create_app(
     def library_tree_api(conn=Depends(get_conn)):
         return library_tree(conn)
 
+    @app.put("/api/pin-order")
+    def pin_order_update(payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
+        kind = str(payload.get("kind") or "").strip()
+        raw_ids = payload.get("ids")
+        if kind not in ("game", "chapter", "character", "scene", "bookmark") or not isinstance(raw_ids, list) or len(raw_ids) > 500:
+            raise HTTPException(status_code=422, detail="置顶顺序参数不正确")
+        ids = [str(value or "").strip() for value in raw_ids]
+        if any(not value for value in ids) or len(set(ids)) != len(ids):
+            raise HTTPException(status_code=422, detail="置顶顺序不能包含空值或重复项")
+        if not ids:
+            return {"ok": True}
+        marks = ",".join("?" for _ in ids)
+        shared = store.shared
+        if kind == "game":
+            rows = shared.execute(f"SELECT id, is_pinned FROM games WHERE id IN ({marks})", ids).fetchall()
+            if len(rows) != len(ids) or any(not int(r["is_pinned"] or 0) for r in rows):
+                raise HTTPException(status_code=422, detail="只能重排已置顶的作品")
+            for position, item_id in enumerate(ids, 1):
+                shared.execute("UPDATE games SET pin_order=? WHERE id=?", (position, item_id))
+        elif kind == "chapter":
+            game_id = str(payload.get("game_id") or "").strip()
+            if not game_id or not shared.execute("SELECT 1 FROM games WHERE id=?", (game_id,)).fetchone():
+                raise HTTPException(status_code=422, detail="作品不存在")
+            rows = shared.execute(
+                f"SELECT id, is_pinned FROM scenes WHERE game_id=? AND id IN ({marks})", [game_id, *ids]
+            ).fetchall()
+            if len(rows) != len(ids) or any(not int(r["is_pinned"] or 0) for r in rows):
+                raise HTTPException(status_code=422, detail="只能重排该作品内已置顶的章节")
+            for position, item_id in enumerate(ids, 1):
+                shared.execute("UPDATE scenes SET pin_order=? WHERE game_id=? AND id=?", (position, game_id, item_id))
+        elif kind == "character":
+            game_id = str(payload.get("game_id") or "").strip()
+            if not game_id:
+                raise HTTPException(status_code=422, detail="缺少作品 ID")
+            conn = store.for_game(game_id)
+            _require_game(shared, game_id)
+            rows = conn.execute(
+                f"SELECT id, is_pinned FROM characters WHERE game_id=? AND id IN ({marks})", [game_id, *ids]
+            ).fetchall()
+            if len(rows) != len(ids) or any(not int(r["is_pinned"] or 0) for r in rows):
+                raise HTTPException(status_code=422, detail="只能重排该作品内已置顶的角色")
+            for position, item_id in enumerate(ids, 1):
+                conn.execute("UPDATE characters SET pin_order=? WHERE game_id=? AND id=?", (position, game_id, item_id))
+        elif kind == "scene":
+            rows = shared.execute(f"SELECT id, pinned FROM custom_scenes WHERE id IN ({marks})", ids).fetchall()
+            if len(rows) != len(ids) or any(not int(r["pinned"] or 0) for r in rows):
+                raise HTTPException(status_code=422, detail="只能重排已置顶的场景")
+            for position, item_id in enumerate(ids, 1):
+                shared.execute("UPDATE custom_scenes SET pin_order=? WHERE id=?", (position, item_id))
+        else:
+            rows = shared.execute(f"SELECT id, pinned FROM bookmarks WHERE id IN ({marks})", ids).fetchall()
+            if len(rows) != len(ids) or any(not int(r["pinned"] or 0) for r in rows):
+                raise HTTPException(status_code=422, detail="只能重排已置顶的书签")
+            for position, item_id in enumerate(ids, 1):
+                shared.execute("UPDATE bookmarks SET pin_order=? WHERE id=?", (position, item_id))
+        store.commit()
+        return {"ok": True, "kind": kind, "count": len(ids)}
+
     @app.get("/api/cleaning/packs")
     def cleaning_packs_list():
         return {"items": list_cleaning_packs(app.state.data_root)}

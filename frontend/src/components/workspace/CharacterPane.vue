@@ -18,6 +18,10 @@ const active = computed(() => props.characters.find((c) => c.id === props.charac
 const actual = computed(() => [...props.characters.filter((c) => !c.is_builtin)].sort((a, b) => {
   const pin = Number(b.is_pinned) - Number(a.is_pinned)
   if (pin) return pin
+  if (a.is_pinned && b.is_pinned) {
+    const order = Number(a.pin_order || 0) - Number(b.pin_order || 0)
+    if (order) return order
+  }
   return b.line_count - a.line_count || a.name.localeCompare(b.name, 'zh-CN')
 }))
 const special = computed(() => props.characters.filter((c) => c.is_builtin && c.line_count > 0))

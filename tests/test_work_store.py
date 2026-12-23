@@ -214,6 +214,66 @@ class WorkStoreTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertIsNone(self.client.get("/api/reading/state/latest").json()["state"]["chapter_id"])
 
+    def test_pin_order_persists_for_every_pinnable_kind(self):
+        tree = self.client.get("/api/library/tree").json()["items"]
+        self.assertTrue(all("pin_order" in item for item in tree))
+
+        for gid in ("g1", "g2"):
+            r = self.client.patch(f"/api/games/{gid}", json={"is_pinned": True})
+            self.assertEqual(r.status_code, 200, r.text)
+        r = self.client.put("/api/pin-order", json={"kind": "game", "ids": ["g2", "g1"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        tree = {item["id"]: item for item in self.client.get("/api/library/tree").json()["items"]}
+        self.assertEqual((tree["g1"]["pin_order"], tree["g2"]["pin_order"]), (2, 1))
+
+        for chapter_id in ("s1", "s2"):
+            r = self.client.patch(f"/api/games/g1/chapters/{chapter_id}", json={"is_pinned": True})
+            self.assertEqual(r.status_code, 200, r.text)
+        r = self.client.put("/api/pin-order", json={"kind": "chapter", "game_id": "g1", "ids": ["s2", "s1"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        chapters = {item["id"]: item for item in self.client.get("/api/games/g1/chapters").json()["items"]}
+        self.assertEqual((chapters["s1"]["pin_order"], chapters["s2"]["pin_order"]), (2, 1))
+
+        for character_id in ("c1", "c2"):
+            r = self.client.patch(f"/api/games/g1/characters/{character_id}", json={"is_pinned": True})
+            self.assertEqual(r.status_code, 200, r.text)
+        r = self.client.put("/api/pin-order", json={"kind": "character", "game_id": "g1", "ids": ["c2", "c1"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        characters = {item["id"]: item for item in self.client.get("/api/games/g1/characters").json()["items"]}
+        self.assertEqual((characters["c1"]["pin_order"], characters["c2"]["pin_order"]), (2, 1))
+
+        r = self.client.post("/api/custom-scenes", json={
+            "game_id": "g2", "name": "第二场景", "start_line_uid": "L1_bbbbbb",
+            "end_line_uid": "L2_bbbbbb", "end_scope": "scene",
+        })
+        self.assertEqual(r.status_code, 200, r.text)
+        second_scene = r.json()["id"]
+        for scene_id in (self.scene_id, second_scene):
+            r = self.client.patch(f"/api/custom-scenes/{scene_id}", json={"pinned": True})
+            self.assertEqual(r.status_code, 200, r.text)
+        r = self.client.put("/api/pin-order", json={"kind": "scene", "ids": [second_scene, self.scene_id]})
+        self.assertEqual(r.status_code, 200, r.text)
+        rail_scenes = self.client.get("/api/library/rail/scenes?limit=40").json()["items"]
+        self.assertEqual([item["id"] for item in rail_scenes if item["pinned"]][:2], [second_scene, self.scene_id])
+        self.assertEqual((rail_scenes[0]["pin_order"], rail_scenes[1]["pin_order"]), (1, 2))
+
+        bookmark_ids = [item["id"] for item in self.client.get("/api/bookmarks?limit=40").json()["items"]]
+        for bookmark_id in bookmark_ids:
+            r = self.client.patch(f"/api/bookmarks/{bookmark_id}", json={"pinned": True})
+            self.assertEqual(r.status_code, 200, r.text)
+        reordered = list(reversed(bookmark_ids))
+        r = self.client.put("/api/pin-order", json={"kind": "bookmark", "ids": reordered})
+        self.assertEqual(r.status_code, 200, r.text)
+        rail_bookmarks = self.client.get("/api/library/rail/bookmarks?limit=40").json()["items"]
+        self.assertEqual([item["id"] for item in rail_bookmarks if item["pinned"]], reordered)
+        self.assertEqual((rail_bookmarks[0]["pin_order"], rail_bookmarks[1]["pin_order"]), (1, 2))
+
+        self.assertEqual(self.client.put("/api/pin-order", json={"kind": "game", "ids": ["missing"]}).status_code, 422)
+        self.assertEqual(self.client.put("/api/pin-order", json={
+            "kind": "chapter", "game_id": "g2", "ids": ["s1"],
+        }).status_code, 422)
+        self.assertEqual(self.client.put("/api/pin-order", json={"kind": "game", "ids": ["g1", "g1"]}).status_code, 422)
+
     def test_character_lines_keyword_search(self):
         url = "/api/games/g1/characters/c1/lines"
         r = self.client.get(url, params={"q": "星光", "limit": 1, "offset": 0})

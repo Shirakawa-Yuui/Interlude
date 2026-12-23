@@ -20,6 +20,9 @@ import { fitMenuPosition } from '../menuPosition'
 type Mode = 'clean' | 'dialogue' | 'character' | 'analysis'
 type RailTab = 'scenes' | 'bookmarks'
 type RailSort = 'work' | 'name-asc' | 'name-desc' | 'updated-desc' | 'created-desc'
+type PinEntityKind = 'game' | 'chapter' | 'character' | 'scene' | 'bookmark'
+interface PinTarget { kind: 'game' | 'chapter' | 'character'; gameId: string; id: string; name: string; pinned: boolean }
+interface PinOrderPayload { kind: PinEntityKind; gameId?: string; ids: string[] }
 interface ContextMenuState { x: number; y: number; kind: 'game' | 'chapter'; gameId: string; chapterId?: string; name: string; pinned?: boolean }
 interface ImportState { open: boolean; path: string; loading: boolean; error: string; issues: any[]; result: any }
 const RAIL_PAGE_SIZE = 40
@@ -67,6 +70,7 @@ let startupWatchStopped = false
 let stateSaveTimer: number | undefined
 let pendingStateWrite: ReadingSnapshot | null = null
 let stateWriteChain: Promise<void> = Promise.resolve()
+let pinToggleBusy = false
 const bootError = ref('')
 const contextMenu = ref<ContextMenuState | null>(null)
 const ctxMenuEl = ref<HTMLElement | null>(null)
@@ -694,34 +698,74 @@ function beginRenameFromSidebar(kind: 'game' | 'chapter', payload: { gameId: str
 }
 function onSidebarRenameGame(payload: { gameId: string; name: string }) { beginRenameFromSidebar('game', payload) }
 function onSidebarRenameChapter(payload: { gameId: string; chapterId: string; name: string }) { beginRenameFromSidebar('chapter', payload) }
+
+async function togglePinnedTarget(target: PinTarget) {
+  if (pinToggleBusy) return
+  pinToggleBusy = true
+  const pinned = !target.pinned
+  try {
+    const now = new Date().toISOString()
+    if (target.kind === 'game') {
+      await api.patch(`/api/games/${target.gameId}`, { is_pinned: pinned })
+      treeGames.value = treeGames.value.map((g) => g.id === target.gameId
+        ? { ...g, is_pinned: pinned ? 1 : 0, updated_at: now } : g)
+    } else if (target.kind === 'chapter') {
+      await api.patch(`/api/games/${target.gameId}/chapters/${encodeURIComponent(target.id)}`, { is_pinned: pinned })
+      chaptersByGame.value = {
+        ...chaptersByGame.value,
+        [target.gameId]: (chaptersByGame.value[target.gameId] || []).map((sc) => sc.id === target.id
+          ? { ...sc, is_pinned: pinned ? 1 : 0, updated_at: now } : sc),
+      }
+    } else {
+      await api.patch(`/api/games/${target.gameId}/characters/${encodeURIComponent(target.id)}`, { is_pinned: pinned })
+      charactersByGame.value = {
+        ...charactersByGame.value,
+        [target.gameId]: (charactersByGame.value[target.gameId] || []).map((ch) => ch.id === target.id
+          ? { ...ch, is_pinned: pinned, updated_at: now } : ch),
+      }
+    }
+    v3Toast(pinned ? `已置顶：${target.name}` : `已取消置顶：${target.name}`, 'info')
+  } catch (e) { v3Toast(errorMessage(e), 'error') }
+  finally { pinToggleBusy = false }
+}
+
 async function togglePinnedFromContext() {
   const c = contextMenu.value
   if (!c) return
-  if (mode.value === 'dialogue') captureReadingReturnState()
-  const keep = {
-    gameId: selectedGameId.value, chapterId: selectedChapterId.value, characterId: selectedCharacterId.value,
-    sceneId: activeSceneId.value, pending: pendingRestoreState.value,
-    analysisIds: [...selectedAnalysisChapterIds.value], analysisAnchor: analysisAnchorId.value,
-  }
-  try {
-    if (c.kind === 'game') await api.patch(`/api/games/${c.gameId}`, { is_pinned: !c.pinned })
-    else await api.patch(`/api/games/${c.gameId}/chapters/${encodeURIComponent(c.chapterId || '')}`, { is_pinned: !c.pinned })
-    contextMenu.value = null
-    if (c.kind === 'chapter') {
-      invalidateChapters(c.gameId)
-      await ensureChapters(c.gameId, true)
+  contextMenu.value = null
+  await togglePinnedTarget({
+    kind: c.kind, gameId: c.gameId, id: c.kind === 'game' ? c.gameId : (c.chapterId || ''),
+    name: c.name, pinned: !!c.pinned,
+  })
+}
+
+function applyPinOrder(payload: PinOrderPayload) {
+  const rank = new Map(payload.ids.map((id, index) => [id, index + 1]))
+  if (payload.kind === 'game') {
+    treeGames.value = treeGames.value.map((g) => rank.has(g.id) ? { ...g, pin_order: rank.get(g.id) } : g)
+  } else if (payload.kind === 'chapter') {
+    const gameId = payload.gameId || ''
+    chaptersByGame.value = {
+      ...chaptersByGame.value,
+      [gameId]: (chaptersByGame.value[gameId] || []).map((sc) => rank.has(sc.id) ? { ...sc, pin_order: rank.get(sc.id) } : sc),
     }
-    await reloadGames()
-    // A pin toggle only changes sidebar order. It must never act as opening the
-    // clicked game (or returning to a game folder).
-    selectedGameId.value = keep.gameId
-    selectedChapterId.value = keep.chapterId
-    selectedCharacterId.value = keep.characterId
-    activeSceneId.value = keep.sceneId
-    pendingRestoreState.value = keep.pending
-    selectedAnalysisChapterIds.value = keep.analysisIds
-    analysisAnchorId.value = keep.analysisAnchor
-    v3Toast(c.pinned ? `已取消置顶：${c.name}` : `已置顶：${c.name}`, 'info')
+  } else if (payload.kind === 'character') {
+    const gameId = payload.gameId || ''
+    charactersByGame.value = {
+      ...charactersByGame.value,
+      [gameId]: (charactersByGame.value[gameId] || []).map((ch) => rank.has(ch.id) ? { ...ch, pin_order: rank.get(ch.id) } : ch),
+    }
+  } else if (payload.kind === 'scene') {
+    scenes.value = scenes.value.map((sc) => rank.has(sc.id) ? { ...sc, pin_order: rank.get(sc.id) } : sc)
+  } else if (payload.kind === 'bookmark') {
+    bookmarks.value = bookmarks.value.map((bm) => rank.has(bm.id) ? { ...bm, pin_order: rank.get(bm.id) } : bm)
+  }
+}
+
+async function reorderPins(payload: PinOrderPayload) {
+  try {
+    await api.put('/api/pin-order', { kind: payload.kind, game_id: payload.gameId, ids: payload.ids })
+    applyPinOrder(payload)
   } catch (e) { v3Toast(errorMessage(e), 'error') }
 }
 async function submitRename() {
@@ -1040,6 +1084,7 @@ onBeforeUnmount(() => {
             @select-analysis-chapter="selectAnalysisChapter" @toggle-analysis-chapter="toggleAnalysisChapter" @select-analysis-range="selectAnalysisRange"
             @toggle-expand="toggleExpand" @toggle-collapse="leftCollapsed = true" @add-game="openImportDialog"
             @expand-all="expandAll" @context-menu="openContext"
+            @toggle-pin="togglePinnedTarget" @reorder-pins="reorderPins"
             @rename-game="onSidebarRenameGame" @rename-chapter="onSidebarRenameChapter"
           />
         </div>
@@ -1096,6 +1141,7 @@ onBeforeUnmount(() => {
           :sort-mode="railSort" :total="railTotals[railTab]" :has-more="railHasMore[railTab]" :loading="railLoading"
           @update:tab="railTab = $event as RailTab" @update:query="railQuery = $event" @update:sort-mode="railSort = $event as RailSort"
           @load-more="onRailLoadMore" @toggle-collapse="rightCollapsed = true" @scene-click="onSceneClick" @bookmark-click="onBookmarkClick" @changed="onRightChanged"
+          @reorder-pins="reorderPins"
         />
       </div>
     </section>

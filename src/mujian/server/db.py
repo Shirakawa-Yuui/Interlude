@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS games (
     protagonist_name TEXT,
     source_dir TEXT,
     is_pinned INTEGER NOT NULL DEFAULT 0,
+    pin_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     imported_at TEXT NOT NULL,
@@ -84,6 +85,7 @@ CREATE TABLE IF NOT EXISTS scenes (
     first_line_uid TEXT,
     last_line_uid TEXT,
     is_pinned INTEGER NOT NULL DEFAULT 0,
+    pin_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT,
     updated_at TEXT
 );
@@ -103,6 +105,7 @@ CREATE TABLE IF NOT EXISTS characters (
     note TEXT,
     is_favorite INTEGER NOT NULL DEFAULT 0,
     is_pinned INTEGER NOT NULL DEFAULT 0,
+    pin_order INTEGER NOT NULL DEFAULT 0,
     color_custom INTEGER NOT NULL DEFAULT 0,
     line_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -188,6 +191,7 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     fallback TEXT,
     anchor_status TEXT NOT NULL DEFAULT 'ok',
     pinned INTEGER NOT NULL DEFAULT 0,
+    pin_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -231,6 +235,7 @@ CREATE TABLE IF NOT EXISTS custom_scenes (
     start_fallback TEXT,
     end_fallback TEXT,
     pinned INTEGER NOT NULL DEFAULT 0,
+    pin_order INTEGER NOT NULL DEFAULT 0,
     anchor_status TEXT NOT NULL DEFAULT 'ok',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -394,6 +399,10 @@ def init_db(db_path: Path | str) -> None:
         bookmark_cols = {r[1] for r in conn.execute("PRAGMA table_info(bookmarks)").fetchall()}
         if "pinned" not in bookmark_cols:
             conn.execute("ALTER TABLE bookmarks ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        for pin_table in ("games", "scenes", "characters", "custom_scenes", "bookmarks"):
+            pin_cols = {r[1] for r in conn.execute(f"PRAGMA table_info({pin_table})").fetchall()}
+            if "pin_order" not in pin_cols:
+                conn.execute(f"ALTER TABLE {pin_table} ADD COLUMN pin_order INTEGER NOT NULL DEFAULT 0")
         override_cols = {r[1] for r in conn.execute("PRAGMA table_info(line_overrides)").fetchall()}
         if "text" not in override_cols:
             conn.execute("ALTER TABLE line_overrides ADD COLUMN text TEXT")

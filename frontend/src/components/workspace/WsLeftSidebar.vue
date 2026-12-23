@@ -9,6 +9,8 @@ import type { BuiltScene, CharacterData, ReaderGame } from '../../types'
 type Mode = 'clean' | 'dialogue' | 'character' | 'analysis'
 type SortMode = 'name-asc' | 'name-desc' | 'updated-desc' | 'updated-asc' | 'created-desc' | 'created-asc'
   | 'char-lines-desc' | 'char-lines-asc' | 'char-name-asc' | 'char-name-desc'
+type PinEntityKind = 'game' | 'chapter' | 'character'
+interface PinTarget { kind: PinEntityKind; gameId: string; id: string; name: string; pinned: boolean }
 
 const props = defineProps<{
   mode: Mode
@@ -36,6 +38,8 @@ const emit = defineEmits<{
   (e: 'context-menu', payload: { x: number; y: number; kind: 'game' | 'chapter'; gameId: string; chapterId?: string; name: string; pinned?: boolean }): void
   (e: 'rename-game', payload: { gameId: string; name: string }): void
   (e: 'rename-chapter', payload: { gameId: string; chapterId: string; name: string }): void
+  (e: 'toggle-pin', target: PinTarget): void
+  (e: 'reorder-pins', payload: { kind: PinEntityKind; gameId: string; ids: string[] }): void
 }>()
 
 const query = ref('')
@@ -59,31 +63,50 @@ watch(() => props.mode, (m) => {
 const q = computed(() => query.value.trim().toLowerCase())
 const isChar = computed(() => props.mode === 'character')
 
+function comparePinnedFirst<T extends { is_pinned?: number | boolean; pin_order?: number | null }>(
+  a: T, b: T, fallback: () => number,
+): number {
+  const ap = a.is_pinned ? 1 : 0
+  const bp = b.is_pinned ? 1 : 0
+  if (ap !== bp) return bp - ap
+  if (!ap) return fallback()
+  const ao = Number(a.pin_order || 0)
+  const bo = Number(b.pin_order || 0)
+  if (ao !== bo) return ao - bo
+  return fallback()
+}
+
 function sortChars(list: CharacterData[]): CharacterData[] {
   const arr = [...list]
-  arr.sort((a, b) => {
-    const pinOrder = Number(b.is_pinned) - Number(a.is_pinned)
-    if (pinOrder) return pinOrder
+  arr.sort((a, b) => comparePinnedFirst(a, b, () => {
     if (sortMode.value === 'char-lines-desc') return b.line_count - a.line_count || a.name.localeCompare(b.name, 'zh-CN')
     if (sortMode.value === 'char-lines-asc') return a.line_count - b.line_count || a.name.localeCompare(b.name, 'zh-CN')
     if (sortMode.value === 'char-name-desc') return b.name.localeCompare(a.name, 'zh-CN')
     return a.name.localeCompare(b.name, 'zh-CN')
-  })
+  }))
   return arr
 }
 function sortChapters(list: BuiltScene[]): BuiltScene[] {
   const arr = [...list]
-  arr.sort((a, b) => {
-    const pinOrder = Number(b.is_pinned || 0) - Number(a.is_pinned || 0)
-    if (pinOrder) return pinOrder
+  arr.sort((a, b) => comparePinnedFirst(a, b, () => {
     if (sortMode.value === 'name-desc') return b.name.localeCompare(a.name, 'zh-CN', { numeric: true })
     if (sortMode.value === 'updated-desc') return (b.updated_at || '').localeCompare(a.updated_at || '') || a.ord - b.ord
     if (sortMode.value === 'updated-asc') return (a.updated_at || '').localeCompare(b.updated_at || '') || a.ord - b.ord
     if (sortMode.value === 'created-desc') return (b.created_at || '').localeCompare(a.created_at || '') || a.ord - b.ord
     if (sortMode.value === 'created-asc') return (a.created_at || '').localeCompare(b.created_at || '') || a.ord - b.ord
     return a.name.localeCompare(b.name, 'zh-CN', { numeric: true })
-  })
+  }))
   return arr
+}
+function sortGames(list: ReaderGame[]): ReaderGame[] {
+  return [...list].sort((a, b) => comparePinnedFirst(a, b, () => {
+    if (sortMode.value === 'name-desc') return b.display_name.localeCompare(a.display_name, 'zh-CN', { numeric: true })
+    if (sortMode.value === 'updated-desc') return (b.updated_at || '').localeCompare(a.updated_at || '')
+    if (sortMode.value === 'updated-asc') return (a.updated_at || '').localeCompare(b.updated_at || '')
+    if (sortMode.value === 'created-desc') return (b.created_at || '').localeCompare(a.created_at || '')
+    if (sortMode.value === 'created-asc') return (a.created_at || '').localeCompare(b.created_at || '')
+    return a.display_name.localeCompare(b.display_name, 'zh-CN', { numeric: true })
+  }))
 }
 function expanded(gameId: string): boolean { return !!q.value || props.expanded.includes(gameId) }
 
@@ -96,16 +119,7 @@ type TreeRow =
 /** 把当前展开的树扁平化；只计算已展开游戏的子项，不展开就不排序、不扫描。 */
 const rows = computed<TreeRow[]>(() => {
   const needle = q.value
-  const sortedGames = [...props.games].sort((a, b) => {
-    const pinOrder = Number(b.is_pinned || 0) - Number(a.is_pinned || 0)
-    if (pinOrder) return pinOrder
-    if (sortMode.value === 'name-desc') return b.display_name.localeCompare(a.display_name, 'zh-CN', { numeric: true })
-    if (sortMode.value === 'updated-desc') return (b.updated_at || '').localeCompare(a.updated_at || '')
-    if (sortMode.value === 'updated-asc') return (a.updated_at || '').localeCompare(b.updated_at || '')
-    if (sortMode.value === 'created-desc') return (b.created_at || '').localeCompare(a.created_at || '')
-    if (sortMode.value === 'created-asc') return (a.created_at || '').localeCompare(b.created_at || '')
-    return a.display_name.localeCompare(b.display_name, 'zh-CN', { numeric: true })
-  })
+  const sortedGames = sortGames(props.games)
   const out: TreeRow[] = []
   for (const game of sortedGames) {
     const gameHit = !needle || game.display_name.toLowerCase().includes(needle)
@@ -142,6 +156,41 @@ const rows = computed<TreeRow[]>(() => {
   }
   return out
 })
+
+const selectedPinTarget = computed<PinTarget | null>(() => {
+  const game = props.games.find((g) => g.id === props.selectedGameId)
+  if (!game) return null
+  const gameTarget = (): PinTarget => ({
+    kind: 'game', gameId: game.id, id: game.id, name: game.display_name, pinned: !!game.is_pinned,
+  })
+  if (props.mode === 'character') {
+    if (props.selectedCharacterId) {
+      const char = (props.charactersByGame[game.id] || []).find((c) => c.id === props.selectedCharacterId && !c.is_builtin)
+      if (char) return { kind: 'character', gameId: game.id, id: char.id, name: char.name, pinned: !!char.is_pinned }
+    }
+    return gameTarget()
+  }
+  if (props.mode === 'analysis') {
+    if (props.selectedAnalysisChapterIds.length === 1) {
+      const chapter = game.scenes.find((sc) => sc.id === props.selectedAnalysisChapterIds[0])
+      if (chapter) return { kind: 'chapter', gameId: game.id, id: chapter.id, name: chapter.name, pinned: !!chapter.is_pinned }
+    }
+    return props.selectedAnalysisChapterIds.length === 0 ? gameTarget() : null
+  }
+  if (props.selectedChapterId) {
+    const chapter = game.scenes.find((sc) => sc.id === props.selectedChapterId)
+    if (chapter) return { kind: 'chapter', gameId: game.id, id: chapter.id, name: chapter.name, pinned: !!chapter.is_pinned }
+  }
+  return gameTarget()
+})
+const selectedPinTitle = computed(() => {
+  const target = selectedPinTarget.value
+  if (!target) return '选择单个可置顶项目'
+  return `${target.pinned ? '取消置顶' : '置顶'}：${target.name}`
+})
+function toggleSelectedPin() {
+  if (selectedPinTarget.value) emit('toggle-pin', selectedPinTarget.value)
+}
 
 // 固定行高虚拟列表：无论展开多少目录，DOM 中只保留视口附近约 30 行。
 const ROW_HEIGHT = 30
@@ -235,6 +284,101 @@ function clickChapter(game: ReaderGame, sc: BuiltScene, e: MouseEvent) {
 function clickChar(game: ReaderGame, c: CharacterData) {
   emit('select-character', game.id, c.id)
 }
+
+type PinnedRowTarget = { kind: PinEntityKind; gameId: string; id: string }
+const pinDrag = ref<PinnedRowTarget | null>(null)
+const pinDrop = ref<{ key: string; half: 'before' | 'after' } | null>(null)
+
+function pinTargetForRow(row: TreeRow): PinnedRowTarget | null {
+  if (row.type === 'game') {
+    // Games are one global pinned group; chapters and characters are scoped
+    // to their owning game.
+    return row.game.is_pinned ? { kind: 'game', gameId: '', id: row.game.id } : null
+  }
+  if (row.type === 'chapter') {
+    return row.chapter.is_pinned ? { kind: 'chapter', gameId: row.game.id, id: row.chapter.id } : null
+  }
+  if (row.type === 'char') {
+    return row.char.is_pinned ? { kind: 'character', gameId: row.game.id, id: row.char.id } : null
+  }
+  return null
+}
+
+function pinnedGroupIds(kind: PinEntityKind, gameId: string): string[] {
+  if (kind === 'game') {
+    return sortGames(props.games).filter((g) => !!g.is_pinned).map((g) => g.id)
+  }
+  const game = props.games.find((g) => g.id === gameId)
+  if (!game) return []
+  if (kind === 'chapter') {
+    return sortChapters(game.scenes).filter((sc) => !!sc.is_pinned).map((sc) => sc.id)
+  }
+  const raw = (props.charactersByGame[gameId] || []).filter((c) => !c.is_builtin)
+  return sortChars(raw).filter((c) => !!c.is_pinned).map((c) => c.id)
+}
+
+function rowDropHalf(row: TreeRow): 'before' | 'after' | null {
+  const drop = pinDrop.value
+  return drop && drop.key === row.key ? drop.half : null
+}
+function onPinDragStart(row: TreeRow, e: DragEvent) {
+  const source = pinTargetForRow(row)
+  const target = e.target as HTMLElement | null
+  // Keep the expand/collapse button as a plain click target even though the
+  // whole pinned game row is draggable.
+  if (!source || (target && target.closest('button.chev'))) {
+    e.preventDefault()
+    return
+  }
+  pinDrag.value = source
+  pinDrop.value = null
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/plain', row.key)
+  }
+}
+function onPinDragOver(row: TreeRow, e: DragEvent) {
+  const drag = pinDrag.value
+  const over = pinTargetForRow(row)
+  if (!drag || !over || drag.kind !== over.kind || drag.gameId !== over.gameId || drag.id === over.id) {
+    if (pinDrop.value?.key === row.key) pinDrop.value = null
+    return
+  }
+  e.preventDefault()
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  pinDrop.value = { key: row.key, half: e.clientY < rect.top + rect.height / 2 ? 'before' : 'after' }
+  if (e.dataTransfer) {
+    try { e.dataTransfer.dropEffect = 'move' } catch {}
+  }
+}
+function onPinDragLeave(row: TreeRow, e: DragEvent) {
+  const el = e.currentTarget as HTMLElement
+  if (pinDrop.value?.key === row.key && !el.contains(e.relatedTarget as Node | null)) pinDrop.value = null
+}
+function onPinDrop(row: TreeRow, e: DragEvent) {
+  const drag = pinDrag.value
+  const over = pinTargetForRow(row)
+  const half = rowDropHalf(row)
+  if (!drag || !over || !half || drag.kind !== over.kind || drag.gameId !== over.gameId || drag.id === over.id) return
+  e.preventDefault()
+  e.stopPropagation()
+  const current = pinnedGroupIds(drag.kind, drag.gameId)
+  const without = current.filter((id) => id !== drag.id)
+  const targetIndex = without.indexOf(over.id)
+  if (targetIndex < 0) { onPinDragEnd(); return }
+  const next = [...without]
+  next.splice(targetIndex + (half === 'after' ? 1 : 0), 0, drag.id)
+  pinDrag.value = null
+  pinDrop.value = null
+  if (next.join('\u0000') !== current.join('\u0000')) {
+    emit('reorder-pins', { kind: drag.kind, gameId: drag.gameId, ids: next })
+  }
+}
+function onPinDragEnd() {
+  pinDrag.value = null
+  pinDrop.value = null
+}
+watch([sortMode, () => props.mode], () => onPinDragEnd())
 </script>
 
 <template>
@@ -245,6 +389,7 @@ function clickChar(game: ReaderGame, c: CharacterData) {
         <button v-if="mode === 'dialogue'" type="button" class="icon-btn sm" title="添加作品" aria-label="添加作品" @click="emit('add-game')"><FolderPlus :size="15" /></button>
         <button type="button" class="icon-btn sm" title="全部展开 / 折叠" aria-label="全部展开" @click="emit('expand-all')"><ChevronsUp :size="15" /></button>
         <button type="button" class="icon-btn sm" :class="{ 'is-active': sortOpen }" :title="`排序：${currentSortLabel}`" aria-label="排序" @click="sortOpen = !sortOpen; treeOpen = false"><ArrowUpDown :size="15" /></button>
+        <button type="button" class="icon-btn sm" :class="{ 'is-active': selectedPinTarget?.pinned }" :disabled="!selectedPinTarget" :title="selectedPinTitle" :aria-label="selectedPinTitle" @click="toggleSelectedPin"><Pin :size="15" :fill="selectedPinTarget?.pinned ? 'currentColor' : 'none'" /></button>
         <button type="button" class="icon-btn sm" title="隐藏左侧栏" aria-label="隐藏左侧栏" @click="emit('toggle-collapse')"><PanelLeftClose :size="15" /></button>
       </div>
     </div>
@@ -262,8 +407,11 @@ function clickChar(game: ReaderGame, c: CharacterData) {
           <template v-for="row in virtualWindow.items" :key="row.key">
             <div
               v-if="row.type === 'game'" class="game-row virtual-row"
-              :class="{ 'is-selected': isGameSelected(row.game.id), 'is-open': expanded(row.game.id) }"
-              @click="clickGame(row.game)" @contextmenu="onGameContext($event, row.game)"
+              :class="{ 'is-selected': isGameSelected(row.game.id), 'is-open': expanded(row.game.id), 'is-drop-before': rowDropHalf(row) === 'before', 'is-drop-after': rowDropHalf(row) === 'after' }"
+              :draggable="!!row.game.is_pinned"
+              @click="clickGame(row.game)" @contextmenu.stop="onGameContext($event, row.game)"
+              @dragstart="onPinDragStart(row, $event)" @dragend="onPinDragEnd"
+              @dragover="onPinDragOver(row, $event)" @dragleave="onPinDragLeave(row, $event)" @drop="onPinDrop(row, $event)"
             >
               <button type="button" class="chev" :title="expanded(row.game.id) ? '折叠' : '展开'" :aria-label="expanded(row.game.id) ? '折叠游戏' : '展开游戏'" @click.stop="toggleGame(row.game.id)">
                 <ChevronDown v-if="expanded(row.game.id)" :size="13" /><ChevronRight v-else :size="13" />
@@ -272,26 +420,35 @@ function clickChar(game: ReaderGame, c: CharacterData) {
               <span class="game-name truncate" @dblclick.stop="onGameDblClick(row.game)">{{ row.game.display_name }}</span>
               <Pin v-if="row.game.is_pinned" :size="11" fill="currentColor" class="tree-pin" />
               <span v-if="mode !== 'character'" class="game-count">{{ row.game.chapter_count }}</span>
+              <span v-if="rowDropHalf(row)" class="pin-drop-line" :class="rowDropHalf(row)" aria-hidden="true" />
             </div>
             <button
               v-else-if="row.type === 'chapter'" type="button" class="chapter-row virtual-row virtual-child"
-              :class="{ 'is-selected': isChapterSelected(row.game.id, row.chapter.id) }"
+              :class="{ 'is-selected': isChapterSelected(row.game.id, row.chapter.id), 'is-drop-before': rowDropHalf(row) === 'before', 'is-drop-after': rowDropHalf(row) === 'after' }"
+              :draggable="!!row.chapter.is_pinned"
               :title="`${row.chapter.source_path}\n${row.chapter.line_count} 句 · ${row.chapter.char_count} 字`"
-              @click="clickChapter(row.game, row.chapter, $event)" @contextmenu="onChapterContext($event, row.game, row.chapter)" @dblclick.stop="onChapterDblClick(row.game, row.chapter)"
+              @click="clickChapter(row.game, row.chapter, $event)" @contextmenu.stop="onChapterContext($event, row.game, row.chapter)" @dblclick.stop="onChapterDblClick(row.game, row.chapter)"
+              @dragstart="onPinDragStart(row, $event)" @dragend="onPinDragEnd"
+              @dragover="onPinDragOver(row, $event)" @dragleave="onPinDragLeave(row, $event)" @drop="onPinDrop(row, $event)"
             >
               <span class="tree-guide" /><FileText :size="13" class="chapter-icon" />
               <span class="chapter-name truncate">{{ row.chapter.name }}</span>
               <Pin v-if="row.chapter.is_pinned" :size="11" fill="currentColor" class="tree-pin" />
               <span class="chapter-lines">{{ row.chapter.line_count }}</span>
+              <span v-if="rowDropHalf(row)" class="pin-drop-line" :class="rowDropHalf(row)" aria-hidden="true" />
             </button>
             <button
               v-else-if="row.type === 'char'" type="button" class="chapter-row char-row virtual-row virtual-child"
-              :class="{ 'is-selected': selectedCharacterId === row.char.id, 'is-pinned': row.char.is_pinned }" @click="clickChar(row.game, row.char)"
+              :class="{ 'is-selected': selectedCharacterId === row.char.id, 'is-pinned': row.char.is_pinned, 'is-drop-before': rowDropHalf(row) === 'before', 'is-drop-after': rowDropHalf(row) === 'after' }"
+              :draggable="!!row.char.is_pinned" @click="clickChar(row.game, row.char)"
+              @dragstart="onPinDragStart(row, $event)" @dragend="onPinDragEnd"
+              @dragover="onPinDragOver(row, $event)" @dragleave="onPinDragLeave(row, $event)" @drop="onPinDrop(row, $event)"
             >
               <span class="tree-guide" /><UserRound :size="13" class="chapter-icon" />
               <span class="chapter-name truncate">{{ row.char.name }}</span>
               <Pin v-if="row.char.is_pinned" :size="12" fill="currentColor" class="char-fav" />
               <span class="chapter-lines">{{ row.char.line_count }}</span>
+              <span v-if="rowDropHalf(row)" class="pin-drop-line" :class="rowDropHalf(row)" aria-hidden="true" />
             </button>
             <div v-else class="tree-empty virtual-row tree-empty-row">{{ row.text }}</div>
           </template>
@@ -307,8 +464,9 @@ function clickChar(game: ReaderGame, c: CharacterData) {
 <style scoped>
 .left-sidebar { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border); background: var(--surface); }
 .side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 43px; padding: 0 7px 0 14px; flex: 0 0 auto; }
-.side-title span { font-size: 12px; font-weight: 600; color: var(--text-2); }
-.side-actions { display: flex; align-items: center; gap: 0; }
+.side-title { min-width: 0; overflow: hidden; }
+.side-title span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; color: var(--text-2); }
+.side-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 0; }
 .side-actions .icon-btn { width: 26px; height: 26px; }
 .sort-menu { position: absolute; z-index: 40; top: 39px; right: 8px; width: 178px; padding: 5px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); box-shadow: var(--shadow); }
 .sort-menu button { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 6px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--text-2); font-size: 10.5px; text-align: left; }
@@ -326,7 +484,11 @@ function clickChar(game: ReaderGame, c: CharacterData) {
 .virtual-child { margin-left: 2px; width: calc(100% - 2px); padding-left: 10px; border-left: 1px solid var(--border); border-radius: 0 5px 5px 0; }
 .virtual-child .tree-guide { margin-left: -10px; width: 7px; }
 .tree-empty-row { display: flex; align-items: center; padding: 0 10px 0 32px; }
-.game-row { display: flex; align-items: center; gap: 5px; height: 30px; padding: 0 6px 0 2px; border-radius: 5px; color: var(--text-2); cursor: pointer; user-select: none; transition: background .12s, color .12s; }
+.game-row { position: relative; display: flex; align-items: center; gap: 5px; height: 30px; padding: 0 6px 0 2px; border-radius: 5px; color: var(--text-2); cursor: pointer; user-select: none; transition: background .12s, color .12s; }
+.pin-drop-line { position: absolute; z-index: 8; left: 2px; right: 2px; height: 9px; display: block; pointer-events: none; background: var(--accent); clip-path: polygon(0 50%, 8px 0, 8px 40%, 100% 40%, 100% 60%, 8px 60%, 8px 100%); }
+.pin-drop-line.before { top: -4px; }
+.pin-drop-line.after { bottom: -4px; }
+.chapter-row .pin-drop-line { left: 4px; right: 4px; }
 .game-row:hover { background: var(--surface-2); color: var(--text); }
 .game-row.is-selected { background: var(--accent-soft); color: var(--accent); }
 .tree-pin { flex: 0 0 auto; color: var(--accent); opacity: .85; }
@@ -337,7 +499,8 @@ function clickChar(game: ReaderGame, c: CharacterData) {
 .game-name { flex: 1; min-width: 0; font-size: 11px; font-weight: 550; }
 .game-count { flex: 0 0 auto; color: var(--faint); font-size: 9px; padding-right: 2px; }
 .children { margin-left: 16px; border-left: 1px solid var(--border); padding-left: 4px; }
-.chapter-row { display: flex; align-items: center; gap: 5px; width: 100%; height: 28px; padding: 0 7px 0 4px; border: 0; border-radius: 5px; background: transparent; color: var(--text-2); text-align: left; font-size: 10.5px; transition: background .12s, color .12s; }
+.chapter-row { position: relative; display: flex; align-items: center; gap: 5px; width: 100%; height: 28px; padding: 0 7px 0 4px; border: 0; border-radius: 5px; background: transparent; color: var(--text-2); text-align: left; font-size: 10.5px; transition: background .12s, color .12s; }
+.chapter-row[draggable='true'] { user-select: none; }
 .chapter-row:hover { background: var(--surface-2); color: var(--text); }
 .chapter-row.is-selected { background: var(--accent-soft); color: var(--accent); }
 .chapter-row.is-pinned:not(.is-selected) { background: color-mix(in srgb, var(--accent-soft) 65%, transparent); color: var(--accent-2); font-weight: 550; }
