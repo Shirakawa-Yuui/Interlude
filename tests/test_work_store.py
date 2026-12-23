@@ -287,6 +287,110 @@ class WorkStoreTests(unittest.TestCase):
         self.assertEqual(self.client.get(url, params={"q": "%"}).json()["total"], 0)
         self.assertEqual(self.client.get(url).json()["total"], 2)
 
+    def test_hidden_lines_roundtrip_and_statistics(self):
+        tree_before = {item["id"]: item for item in self.client.get("/api/library/tree").json()["items"]}
+        chapters_before = {item["id"]: item for item in self.client.get("/api/games/g1/chapters").json()["items"]}
+        chars_before = {item["id"]: item for item in self.client.get("/api/games/g1/characters").json()["items"]}
+        analysis_before = self.client.get("/api/analysis?game_id=g1&scope_type=game&buckets=5").json()
+
+        search = self.client.get("/api/reader/search", params={"game_id": "g1", "q": "星光照耀", "search_by": "text"})
+        self.assertEqual(search.status_code, 200, search.text)
+        self.assertEqual(search.json()["total"], 1)
+
+        r = self.client.post("/api/hidden-lines", json={
+            "game_id": "g1", "line_uids": ["L1_aaaaaa"], "hidden": True,
+        })
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["changed"], 1)
+        blocks = self.client.get("/api/games/g1/hidden-lines?chapter_id=s1").json()
+        self.assertEqual(blocks["count"], 1)
+        self.assertEqual(blocks["blocks"][0]["line_uids"], ["L1_aaaaaa"])
+
+        window = self.client.get("/api/games/g1/lines/window?scene_id=s1").json()
+        self.assertEqual(window["hidden_total"], 1)
+        hidden = {item["line_uid"]: item["hidden"] for item in window["items"]}
+        self.assertTrue(hidden["L1_aaaaaa"])
+        self.assertFalse(hidden.get("L2_aaaaaa", False))
+
+        self.assertEqual(self.client.get("/api/reader/search", params={
+            "game_id": "g1", "q": "星光照耀", "search_by": "text",
+        }).json()["total"], 0)
+        self.assertEqual(self.client.get("/api/search", params={
+            "game_id": "g1", "q": "星光照耀", "mode": "text",
+        }).json()["total"], 0)
+        self.assertEqual(self.client.get("/api/games/g1/characters/c1/lines").json()["total"], 1)
+
+        analysis = self.client.get("/api/analysis?game_id=g1&scope_type=game&buckets=5").json()
+        self.assertEqual(analysis["totals"]["lines"], analysis_before["totals"]["lines"] - 1)
+        self.assertEqual(analysis["totals"]["hidden_count"], 1)
+        chapter_analysis = self.client.get(
+            "/api/analysis?game_id=g1&scope_type=chapters&scope_id=s1,s2&buckets=5"
+        ).json()
+        self.assertEqual(chapter_analysis["totals"]["hidden_count"], 1)
+
+        chars = {item["id"]: item for item in self.client.get("/api/games/g1/characters").json()["items"]}
+        self.assertEqual(chars["c1"]["line_count"], chars_before["c1"]["line_count"] - 1)
+        self.assertLess(chars["c1"]["char_count"], chars_before["c1"]["char_count"])
+        chapters = {item["id"]: item for item in self.client.get("/api/games/g1/chapters").json()["items"]}
+        self.assertEqual(chapters["s1"]["line_count"], chapters_before["s1"]["line_count"] - 1)
+        tree = {item["id"]: item for item in self.client.get("/api/library/tree").json()["items"]}
+        self.assertEqual(tree["g1"]["line_count"], tree_before["g1"]["line_count"] - 1)
+
+        # Unhide by block and ensure the statistics/cache revision recovers.
+        uids = blocks["blocks"][0]["line_uids"]
+        r = self.client.post("/api/hidden-lines", json={"game_id": "g1", "line_uids": uids, "hidden": False})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.client.get("/api/games/g1/hidden-lines?chapter_id=s1").json()["count"], 0)
+        self.assertEqual(self.client.get("/api/reader/search", params={
+            "game_id": "g1", "q": "星光照耀", "search_by": "text",
+        }).json()["total"], 1)
+        after = self.client.get("/api/analysis?game_id=g1&scope_type=game&buckets=5").json()
+        self.assertEqual(after["totals"]["lines"], analysis_before["totals"]["lines"])
+        self.assertEqual(after["totals"]["hidden_count"], 0)
+
+        # Contiguous lines form one block; show-all restores the whole work.
+        r = self.client.post("/api/hidden-lines", json={
+            "game_id": "g1", "line_uids": ["L1_aaaaaa", "L2_aaaaaa"], "hidden": True,
+        })
+        self.assertEqual(r.status_code, 200, r.text)
+        blocks = self.client.get("/api/games/g1/hidden-lines?chapter_id=s1").json()
+        self.assertEqual(blocks["count"], 2)
+        self.assertEqual(len(blocks["blocks"]), 1)
+        self.assertEqual(blocks["blocks"][0]["line_uids"], ["L1_aaaaaa", "L2_aaaaaa"])
+        r = self.client.post("/api/hidden-lines/show-all", json={"game_id": "g1"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["shown"], 2)
+        self.assertEqual(self.client.get("/api/games/g1/hidden-lines?chapter_id=s1").json()["count"], 0)
+
+        self.assertEqual(self.client.post("/api/hidden-lines", json={
+            "game_id": "g1", "line_uids": ["not-a-line"], "hidden": True,
+        }).status_code, 422)
+
+    def test_hidden_lines_work_database_layout(self):
+        activate_work_databases(self.db, self.library)
+        app2 = _make_app(self.base, self.data)
+        client = TestClient(app2)
+        self.assertEqual(app2.state.startup_info["errors"], [])
+        r = client.post("/api/hidden-lines", json={
+            "game_id": "g1", "line_uids": ["L1_aaaaaa"], "hidden": True,
+        })
+        self.assertEqual(r.status_code, 200, r.text)
+        window = client.get("/api/games/g1/lines/window?scene_id=s1").json()
+        self.assertEqual(window["hidden_total"], 1)
+        self.assertTrue(next(x for x in window["items"] if x["line_uid"] == "L1_aaaaaa")["hidden"])
+        self.assertEqual(client.get("/api/reader/search", params={
+            "game_id": "g1", "q": "星光照耀", "search_by": "text",
+        }).json()["total"], 0)
+        analysis = client.get("/api/analysis?game_id=g1&scope_type=game&buckets=5").json()
+        self.assertEqual(analysis["totals"]["hidden_count"], 1)
+        self.assertEqual(client.get("/api/games/g1/characters/c1/lines").json()["total"], 1)
+        r = client.post("/api/hidden-lines/show-all", json={"game_id": "g1"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["shown"], 1)
+        self.assertEqual(client.get("/api/reader/search", params={
+            "game_id": "g1", "q": "星光照耀", "search_by": "text",
+        }).json()["total"], 1)
+
     def test_analysis_cache_revision_and_chapter_inputs(self):
         url = "/api/analysis?game_id=g1&scope_type=game&buckets=5"
         first = self.client.get(url)

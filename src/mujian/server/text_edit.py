@@ -13,6 +13,7 @@ from ..reports import write_report
 from .db import utcnow
 from .game_catalog import refresh_game_catalog
 from .importer import mark_package_imported
+from .line_visibility import not_hidden
 from .read_indexes import bump_game_revision
 
 MAX_TEXT_LENGTH = 20000
@@ -106,7 +107,7 @@ def _refresh_line_fts(conn: sqlite3.Connection, line_id: int, new_text: str) -> 
 
 def _recalc_stats(conn: sqlite3.Connection, game_id: str) -> None:
     conn.execute(
-        "UPDATE scenes SET char_count=COALESCE((SELECT SUM(char_count) FROM lines WHERE game_id=scenes.game_id AND scene_id=scenes.id),0) WHERE game_id=?",
+        f"UPDATE scenes SET char_count=COALESCE((SELECT SUM(char_count) FROM lines WHERE game_id=scenes.game_id AND scene_id=scenes.id AND {not_hidden('lines')}),0) WHERE game_id=?",
         (game_id,),
     )
 

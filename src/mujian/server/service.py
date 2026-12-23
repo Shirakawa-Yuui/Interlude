@@ -13,6 +13,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .analytics import ScopeError, compute_speaker_stats, resolve_scope
 from .db import utcnow
+from .line_visibility import not_hidden
 from .importer import fallback_for_line
 from .store import LibraryStore, game_conn, shared_conn
 from .read_indexes import (
@@ -213,6 +214,13 @@ def game_characters(
                 (game_id, game_id),
             ).fetchall()
         }
+        if not stats:
+            # Hidden-line changes invalidate the preaggregate; rebuild just the
+            # game-level speaker view on demand from visible lines.
+            visible = resolve_scope(
+                conn, game_id, "game", columns="speaker_id, char_count, gidx, line_uid, kind",
+            ).lines
+            stats = compute_speaker_stats(visible)
     out: List[Dict[str, Any]] = []
     for r in rows:
         cid = str(r["id"])
@@ -267,7 +275,13 @@ def single_character(source: Any, game_id: str, character_id: str) -> Optional[D
         "SELECT * FROM speaker_stats WHERE game_id=? AND scope_type='game' AND scope_id=? AND character_id=?",
         (game_id, game_id, cid),
     ).fetchone()
-    st = dict(st_row) if st_row else {}
+    if st_row:
+        st = dict(st_row)
+    else:
+        visible = resolve_scope(
+            conn, game_id, "game", columns="speaker_id, char_count, gidx, line_uid, kind",
+        ).lines
+        st = compute_speaker_stats(visible).get(cid, {})
     return {
         "id": cid,
         "game_id": game_id,
@@ -406,13 +420,13 @@ def _game_summary(source: Any, row: Any) -> Dict[str, Any]:
         else:
             progress = {"line_uid": prog["line_uid"], "updated_at": prog["updated_at"], "gidx": None, "percent": 0.0, "preview": "", "scene_id": None}
     top = conn.execute(
-        """
-        SELECT c.id, COALESCE(NULLIF(c.custom_name,''), c.canonical_name) AS name, c.color, s.line_count
-        FROM speaker_stats s JOIN characters c ON c.game_id=s.game_id AND c.id=s.character_id
-        WHERE s.game_id=? AND s.scope_type='game' AND s.scope_id=? AND c.is_special=0
-        ORDER BY s.line_count DESC LIMIT 4
+        f"""
+        SELECT c.id, COALESCE(NULLIF(c.custom_name,''), c.canonical_name) AS name, c.color, COUNT(*) AS line_count
+        FROM lines l JOIN characters c ON c.game_id=l.game_id AND c.id=l.speaker_id
+        WHERE l.game_id=? AND c.is_special=0 AND {not_hidden('l')}
+        GROUP BY c.id ORDER BY line_count DESC LIMIT 4
         """,
-        (gid, gid),
+        (gid,),
     ).fetchall()
     return {
         "id": gid,
@@ -1152,6 +1166,7 @@ def _search_lines_conn(
     page_size = max(1, min(_max_page_size, int(page_size or 30)))
     where: List[str] = []
     params: List[Any] = []
+    where.append(not_hidden("l"))
     if game_id:
         where.append("l.game_id=?")
         params.append(game_id)
@@ -1316,11 +1331,11 @@ def _search_lines_conn(
             else:
                 spans = _text_spans(text, q)
         before = conn.execute(
-            "SELECT l.* FROM lines l WHERE l.game_id=? AND l.gidx<? ORDER BY l.gidx DESC LIMIT 1",
+            "SELECT l.* FROM lines l WHERE l.game_id=? AND l.gidx<? AND " + not_hidden("l") + " ORDER BY l.gidx DESC LIMIT 1",
             (r["game_id"], r["gidx"]),
         ).fetchone()
         after = conn.execute(
-            "SELECT l.* FROM lines l WHERE l.game_id=? AND l.gidx>? ORDER BY l.gidx ASC LIMIT 1",
+            "SELECT l.* FROM lines l WHERE l.game_id=? AND l.gidx>? AND " + not_hidden("l") + " ORDER BY l.gidx ASC LIMIT 1",
             (r["game_id"], r["gidx"]),
         ).fetchone()
         results.append(

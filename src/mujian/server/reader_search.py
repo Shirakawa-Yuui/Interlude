@@ -6,6 +6,7 @@ import sqlite3
 from typing import Any, Dict, List
 
 from .service import fetch_lines_public
+from .line_visibility import not_hidden
 
 
 def _escape_like(value: str) -> str:
@@ -46,7 +47,7 @@ def reader_search(
         return {"tokens": [], "items": [], "total": 0, "truncated": False, "search_by": search_by}
     if not conn.execute("SELECT 1 FROM games WHERE id=?", (game_id,)).fetchone():
         return {"tokens": tokens, "items": [], "total": 0, "truncated": False, "search_by": search_by}
-    scope = "game_id=?"
+    scope = f"game_id=? AND {not_hidden('lines')}"
     params: List[Any] = [game_id]
     if scene_id:
         scope += " AND scene_id=?"
@@ -88,4 +89,3 @@ def reader_search(
         "truncated": total > limit,
         "search_by": "text",
     }
-

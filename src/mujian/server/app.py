@@ -43,6 +43,15 @@ from .cleaning import (
     update_cleaning_pack,
 )
 from .game_catalog import refresh_game_catalog, refresh_stale_game_catalogs, seed_game_catalog_from_manifests
+from .hidden import (
+    HiddenLinesError,
+    chapter_hidden_blocks,
+    hidden_uid_set,
+    hide_line_uids,
+    show_all_hidden,
+    unhide_line_uids,
+)
+from .line_visibility import not_hidden
 from .db import connect, init_db, utcnow
 from .importer import (
     fallback_for_line,
@@ -214,9 +223,9 @@ def _one_character(conn, game_id: str, character_id: str) -> Dict[str, Any]:
 
 def _update_character_counts(conn, game_id: str) -> None:
     conn.execute(
-        """
+        f"""
         UPDATE characters SET line_count=COALESCE(
-          (SELECT COUNT(*) FROM lines l WHERE l.game_id=characters.game_id AND l.speaker_id=characters.id), 0
+          (SELECT COUNT(*) FROM lines l WHERE l.game_id=characters.game_id AND l.speaker_id=characters.id AND {not_hidden('l')}), 0
         ) WHERE game_id=?
         """,
         (game_id,),
@@ -555,6 +564,54 @@ def create_app(
     @app.get("/api/library/tree")
     def library_tree_api(conn=Depends(get_conn)):
         return library_tree(conn)
+
+    @app.get("/api/games/{game_id}/hidden-lines")
+    def game_hidden_lines(game_id: str, chapter_id: str = Query(...), store=Depends(get_store)):
+        _require_game(store.shared, game_id)
+        conn = store.for_game(game_id)
+        if not conn.execute("SELECT 1 FROM scenes WHERE id=? AND game_id=?", (chapter_id, game_id)).fetchone():
+            raise HTTPException(status_code=404, detail="章节不存在")
+        blocks = chapter_hidden_blocks(conn, game_id, chapter_id)
+        return {"chapter_id": chapter_id, "blocks": blocks, "count": sum(int(b["count"]) for b in blocks)}
+
+    @app.post("/api/hidden-lines")
+    def hidden_lines_update(payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
+        game_id = str(payload.get("game_id") or "").strip()
+        _require_game(store.shared, game_id)
+        try:
+            if bool(payload.get("hidden", True)):
+                result = hide_line_uids(store, game_id, payload.get("line_uids"))
+            else:
+                result = unhide_line_uids(store, game_id, payload.get("line_uids"))
+        except HiddenLinesError as exc:
+            store.rollback()
+            raise HTTPException(status_code=422, detail=str(exc))
+        except Exception:
+            store.rollback()
+            raise
+        store.commit()
+        return {"ok": True, **result}
+
+    @app.post("/api/hidden-lines/show-all")
+    def hidden_lines_show_all(payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
+        game_id = str(payload.get("game_id") or "").strip()
+        _require_game(store.shared, game_id)
+        chapter_id = payload.get("chapter_id")
+        chapter_id = str(chapter_id).strip() if chapter_id else None
+        if chapter_id and not store.shared.execute(
+            "SELECT 1 FROM scenes WHERE id=? AND game_id=?", (chapter_id, game_id)
+        ).fetchone():
+            raise HTTPException(status_code=422, detail="章节不存在")
+        try:
+            result = show_all_hidden(store, game_id, chapter_id)
+        except HiddenLinesError as exc:
+            store.rollback()
+            raise HTTPException(status_code=422, detail=str(exc))
+        except Exception:
+            store.rollback()
+            raise
+        store.commit()
+        return {"ok": True, **result}
 
     @app.put("/api/pin-order")
     def pin_order_update(payload: Dict[str, Any] = Body(...), store=Depends(get_store)):
@@ -1040,7 +1097,7 @@ def create_app(
         _require_game(store.shared, game_id)
         conn = store.for_game(game_id)
         _require_game(conn, game_id)
-        where = ["game_id=?"]
+        where = ["game_id=?", not_hidden("lines")]
         params: List[Any] = [game_id]
         if scene_id:
             where.append("scene_id=?")
@@ -1078,6 +1135,11 @@ def create_app(
         if not conn.execute("SELECT 1 FROM scenes WHERE id=? AND game_id=?", (scene_id, game_id)).fetchone():
             raise HTTPException(status_code=404, detail="章节不存在")
         total = int(conn.execute("SELECT COUNT(*) FROM lines WHERE game_id=? AND scene_id=?", (game_id, scene_id)).fetchone()[0])
+        hidden_total = int(conn.execute(
+            """SELECT COUNT(*) FROM lines l WHERE l.game_id=? AND l.scene_id=?
+               AND EXISTS (SELECT 1 FROM hidden_lines h WHERE h.line_uid=l.line_uid)""",
+            (game_id, scene_id),
+        ).fetchone()[0])
         if around_uid:
             center = conn.execute(
                 "SELECT order_in_scene, gidx FROM lines WHERE line_uid=? AND game_id=? AND scene_id=?",
@@ -1110,10 +1172,13 @@ def create_app(
             marked = {r["line_uid"] for r in conn.execute(
                 f"SELECT line_uid FROM bookmarks WHERE game_id=? AND line_uid IN ({marks})", [game_id, *uids]
             ).fetchall()}
+        hidden = hidden_uid_set(conn, uids)
         for item in items:
             item["bookmarked"] = item["line_uid"] in marked
+            item["hidden"] = item["line_uid"] in hidden
         return {
             "items": items, "total": total, "scene_id": scene_id,
+            "hidden_total": hidden_total,
             "start_index": start, "end_index": end,
             "has_more_before": start > 0, "has_more_after": end < total,
         }
@@ -1227,9 +1292,12 @@ def create_app(
         _require_game(store.shared, game_id)
         conn = store.for_game(game_id)
         _require_game(conn, game_id)
-        total = int(conn.execute("SELECT COUNT(*) FROM lines WHERE game_id=? AND needs_review=1", (game_id,)).fetchone()[0])
+        hidden_filter = not_hidden("lines")
+        total = int(conn.execute(
+            f"SELECT COUNT(*) FROM lines WHERE game_id=? AND needs_review=1 AND {hidden_filter}", (game_id,)
+        ).fetchone()[0])
         rows = conn.execute(
-            "SELECT * FROM lines WHERE game_id=? AND needs_review=1 ORDER BY gidx LIMIT ? OFFSET ?",
+            f"SELECT * FROM lines WHERE game_id=? AND needs_review=1 AND {hidden_filter} ORDER BY gidx LIMIT ? OFFSET ?",
             (game_id, limit, offset),
         ).fetchall()
         manifest = _manifest(conn, game_id)
@@ -1405,7 +1473,7 @@ def create_app(
         conn = store.for_game(game_id)
         _one_character(conn, game_id, character_id)
         keyword = q.strip()
-        where = "game_id=? AND speaker_id=?"
+        where = f"game_id=? AND speaker_id=? AND {not_hidden('lines')}"
         params: List[Any] = [game_id, character_id]
         if keyword:
             escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")

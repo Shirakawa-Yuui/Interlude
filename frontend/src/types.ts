@@ -51,6 +51,7 @@ export interface LineData {
   raw_context?: Array<{ line_no: number; text: string }>
   overridden: boolean
   bookmarked?: boolean
+  hidden?: boolean
   override_note?: string | null
 }
 
@@ -194,6 +195,7 @@ export interface ReaderGame extends GameTreeItem {
 export interface LineWindowResponse {
   items: LineData[]
   total: number
+  hidden_total?: number
   scene_id: string
   start_index: number
   end_index: number
@@ -463,6 +465,7 @@ export interface AnalysisData {
     dialogue_ratio: number
     narration_ratio: number
     speaker_count: number
+    hidden_count?: number
   }
   speakers: AnalysisSpeaker[]
   timeline: {

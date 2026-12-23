@@ -13,6 +13,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .db import utcnow
+from .line_visibility import not_hidden
 
 
 class ScopeError(ValueError):
@@ -34,11 +35,12 @@ def _rows(conn: sqlite3.Connection, sql: str, params: Sequence[Any] = ()) -> Lis
 
 
 def _line_scope_query(
-    conn: sqlite3.Connection, where: str, params: Sequence[Any], columns: str = "*"
+    conn: sqlite3.Connection, where: str, params: Sequence[Any], columns: str = "*", *, include_hidden: bool = False
 ) -> List[Dict[str, Any]]:
+    hidden_filter = "" if include_hidden else f" AND {not_hidden('lines')}"
     return _rows(
         conn,
-        f"SELECT {columns} FROM lines WHERE " + where + " ORDER BY gidx ASC, id ASC",
+        f"SELECT {columns} FROM lines WHERE " + where + hidden_filter + " ORDER BY gidx ASC, id ASC",
         params,
     )
 
@@ -50,27 +52,28 @@ def resolve_scope(
     scope_id: Optional[str] = None,
     columns: str = "*",
     feature_cache_revision: Optional[int] = None,
+    include_hidden: bool = False,
 ) -> Scope:
     scope_type = (scope_type or "game").lower()
     game = conn.execute("SELECT * FROM games WHERE id=?", (game_id,)).fetchone()
     if not game:
         raise ScopeError(f"作品不存在：{game_id}")
     if scope_type == "game":
-        lines = _line_scope_query(conn, "game_id=?", (game_id,), columns)
+        lines = _line_scope_query(conn, "game_id=?", (game_id,), columns, include_hidden=include_hidden)
         return Scope("game", game_id, game_id, str(game["display_name"]), lines)
     if scope_type == "route":
         rid = scope_id or ""
         row = conn.execute("SELECT * FROM routes WHERE id=? AND game_id=?", (rid, game_id)).fetchone()
         if not row:
             raise ScopeError(f"路线不存在：{rid}")
-        lines = _line_scope_query(conn, "game_id=? AND route_id=?", (game_id, rid), columns)
+        lines = _line_scope_query(conn, "game_id=? AND route_id=?", (game_id, rid), columns, include_hidden=include_hidden)
         return Scope("route", rid, game_id, str(row["name"]), lines)
     if scope_type == "scene":
         sid = scope_id or ""
         row = conn.execute("SELECT * FROM scenes WHERE id=? AND game_id=?", (sid, game_id)).fetchone()
         if not row:
             raise ScopeError(f"章节不存在：{sid}")
-        lines = _line_scope_query(conn, "game_id=? AND scene_id=?", (game_id, sid), columns)
+        lines = _line_scope_query(conn, "game_id=? AND scene_id=?", (game_id, sid), columns, include_hidden=include_hidden)
         return Scope("scene", sid, game_id, str(row["name"]), lines)
     if scope_type == "chapters":
         ids = list(dict.fromkeys(x for x in (scope_id or "").split(",") if x))
@@ -83,11 +86,14 @@ def resolve_scope(
         ordered = sorted(rows, key=lambda r: (int(r["ord"]), str(r["id"])))
         oids = [str(r["id"]) for r in ordered]
         marks = ",".join("?" for _ in oids)
-        if feature_cache_revision is not None:
+        if feature_cache_revision is not None and not include_hidden:
             from .analysis_inputs import load_chapter_lines
             lines = load_chapter_lines(conn, game_id, oids, feature_cache_revision)
         else:
-            lines = _line_scope_query(conn, f"game_id=? AND scene_id IN ({marks})", [game_id, *oids], columns)
+            lines = _line_scope_query(
+                conn, f"game_id=? AND scene_id IN ({marks})", [game_id, *oids], columns,
+                include_hidden=include_hidden,
+            )
         names = [str(r["name"]) for r in ordered]
         title = f"已选 {len(oids)} 章：" + "、".join(names[:4]) + ("…" if len(names) > 4 else "")
         return Scope("chapters", ",".join(oids), game_id, title, lines)
@@ -117,9 +123,13 @@ def resolve_scope(
                 "game_id=? AND gidx>=? AND gidx<?",
                 (game_id, int(start["gidx"]), int(end["gidx"])),
                 columns,
+                include_hidden=include_hidden,
             )
         elif str(scene.get("end_scope") or "scene") == "game":
-            lines = _line_scope_query(conn, "game_id=? AND gidx>=?", (game_id, int(start["gidx"])), columns)
+            lines = _line_scope_query(
+                conn, "game_id=? AND gidx>=?", (game_id, int(start["gidx"])), columns,
+                include_hidden=include_hidden,
+            )
         else:
             # 默认到起点所在章节末尾。
             lines = _line_scope_query(
@@ -127,6 +137,7 @@ def resolve_scope(
                 "game_id=? AND scene_id=? AND gidx>=?",
                 (game_id, start["scene_id"], int(start["gidx"])),
                 columns,
+                include_hidden=include_hidden,
             )
         return Scope("custom_scene", sid, game_id, str(scene["name"]), lines, scene)
     raise ScopeError(f"未知的 Scope 类型：{scope_type}")
@@ -438,6 +449,13 @@ def analysis_payload(
     )
     lines = scope.lines
     n = len(lines)
+    hidden_count = 0
+    if conn.execute("SELECT 1 FROM hidden_lines LIMIT 1").fetchone():
+        all_scope = resolve_scope(
+            conn, game_id, scope_type, scope_id,
+            columns="speaker_id, char_count, gidx, line_uid, kind", include_hidden=True,
+        )
+        hidden_count = max(0, len(all_scope.lines) - n)
     requested = max(1, int(requested_buckets or 10))
     effective = min(requested, n) if n else 0
     chars = _character_meta(conn, game_id)
@@ -577,6 +595,7 @@ def analysis_payload(
             "dialogue_ratio": round(kind_counter.get("dialogue", 0) / n, 4) if n else 0.0,
             "narration_ratio": round(kind_counter.get("narration", 0) / n, 4) if n else 0.0,
             "speaker_count": len([s for s in speakers if not s["is_special"]]),
+            "hidden_count": hidden_count,
         },
         "speakers": speakers,
         "timeline": {

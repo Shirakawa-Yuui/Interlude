@@ -616,6 +616,10 @@ function onCharacterUpdated(ch: CharacterData) {
   if (i >= 0) list[i] = ch; else list.push(ch)
   charactersByGame.value = { ...charactersByGame.value, [gid]: list }
 }
+async function onHiddenChanged() {
+  try { await reloadGames(undefined, true) }
+  catch (e) { v3Toast(errorMessage(e), 'error') }
+}
 function onProgressChanged(p: { sceneId: string; lineUid: string }) {
   progressByChapter.value = { ...progressByChapter.value, [p.sceneId]: p.lineUid }
 }
@@ -1121,7 +1125,7 @@ onBeforeUnmount(() => {
               :show-restore-left="leftCollapsed" :show-restore-right="rightCollapsed" :show-narration-label="showNarrationLabel" :show-scene-background="showSceneBackground"
               @restore-left="leftCollapsed = false" @restore-right="rightCollapsed = false"
               @open-line="onReaderOpenLine" @scene-created="onSceneCreated" @progress-changed="onProgressChanged"
-              @reading-state-changed="onReadingStateChanged"
+              @reading-state-changed="onReadingStateChanged" @hidden-changed="onHiddenChanged"
               @bookmark-created="onRightChanged" @text-updated="onRightChanged" @view-character="onViewCharacter"
             />
             <CharacterPane

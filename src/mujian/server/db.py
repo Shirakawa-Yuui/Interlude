@@ -181,6 +181,11 @@ CREATE TABLE IF NOT EXISTS line_overrides (
     updated_at TEXT NOT NULL
 );
 
+-- 稀疏隐藏索引：只存被隐藏台词的 UID，不复制正文，也不重写 lines 行。
+CREATE TABLE IF NOT EXISTS hidden_lines (
+    line_uid TEXT PRIMARY KEY
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS bookmarks (
     id TEXT PRIMARY KEY,
     game_id TEXT NOT NULL,

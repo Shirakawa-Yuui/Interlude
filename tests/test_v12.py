@@ -303,6 +303,22 @@ class V12Tests(unittest.TestCase):
         self.assertIn('emit(\'reorder-pins\', { kind, ids: next })', rail)
         self.assertIn("pin-drop-line", rail)
 
+    def test_hidden_lines_reader_and_toolbar_contract(self):
+        reader = (ROOT / "frontend" / "src" / "components" / "workspace" / "ReaderPane.vue").read_text(encoding="utf-8")
+        workspace = (ROOT / "frontend" / "src" / "views" / "WorkspaceView.vue").read_text(encoding="utf-8")
+        analysis = (ROOT / "frontend" / "src" / "components" / "workspace" / "AnalysisPane.vue").read_text(encoding="utf-8")
+        self.assertIn("async function loadHiddenBlocks()", reader)
+        self.assertIn("async function hideSelectedLines()", reader)
+        self.assertIn("async function showAllHiddenLines()", reader)
+        self.assertIn("async function jumpToNextHidden()", reader)
+        self.assertIn("hidden-lines-placeholder", reader)
+        self.assertIn("已隐藏 {{ row.block.count }} 句台词", reader)
+        self.assertIn("隐藏/显示", reader)
+        self.assertIn("跳转到下一个隐藏位置", reader)
+        self.assertIn("全部显示", reader)
+        self.assertIn('@hidden-changed="onHiddenChanged"', workspace)
+        self.assertIn("hidden_count", analysis)
+
     def test_analysis_resets_character_when_game_changes(self):
         analysis = (ROOT / "frontend" / "src" / "components" / "workspace" / "AnalysisPane.vue").read_text(encoding="utf-8")
         self.assertIn("watch(() => props.gameId, () => {", analysis)

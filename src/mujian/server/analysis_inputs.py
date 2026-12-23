@@ -15,6 +15,7 @@ import zlib
 from typing import Any, Dict, List, Sequence
 
 from .db import utcnow
+from .line_visibility import not_hidden
 
 FEATURE_VERSION = 1
 
@@ -48,7 +49,7 @@ def _encode(data: Dict[str, Any]) -> bytes:
 def _build_chapter_input(conn: sqlite3.Connection, game_id: str, scene_id: str, revision: int) -> Dict[str, Any]:
     rows = conn.execute(
         "SELECT id, speaker_id, char_count, gidx, line_uid, kind FROM lines "
-        "WHERE game_id=? AND scene_id=? ORDER BY gidx ASC, id ASC",
+        "WHERE game_id=? AND scene_id=? AND " + not_hidden("lines") + " ORDER BY gidx ASC, id ASC",
         (game_id, scene_id),
     ).fetchall()
     data = {

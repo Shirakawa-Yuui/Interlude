@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
-  AlignJustify, ArrowDownToLine, ArrowUpToLine, BookOpen, Bookmark, BookmarkPlus, Check, Flag, MessageSquare, Moon, PanelLeftOpen,
-  PanelRightOpen, Plus, RotateCcw, Search, Sun, Type, UserRound, X,
+  AlignJustify, ArrowDownToLine, ArrowUpToLine, BookOpen, Bookmark, BookmarkPlus, Check, ChevronsDown, Eye, EyeOff, Flag,
+  MessageSquare, Moon, PanelLeftOpen, PanelRightOpen, Plus, RotateCcw, Search, Sun, Type, UserRound, X,
 } from 'lucide-vue-next'
 import { api, errorMessage } from '../../api'
 import { appState, applyV3Theme, v3Toast } from '../../v3'
@@ -44,9 +44,19 @@ const emit = defineEmits<{
   (e: 'view-character', payload: { gameId: string; characterId: string }): void
   (e: 'progress-changed', payload: { sceneId: string; lineUid: string }): void
   (e: 'reading-state-changed', payload: ReadingSnapshot): void
+  (e: 'hidden-changed'): void
   (e: 'restore-left'): void
   (e: 'restore-right'): void
 }>()
+
+interface HiddenBlock {
+  first_line_uid: string
+  last_line_uid: string
+  first_gidx: number
+  last_gidx: number
+  count: number
+  line_uids: string[]
+}
 
 const CHUNK = 100
 const lines = ref<LineData[]>([])
@@ -77,9 +87,12 @@ const rangeEndUid = ref('')
 const detachedSelection = ref<{ lines: LineData[]; afterUid: string | null } | null>(null)
 const boxSelecting = ref(false)
 const boxRect = ref({ left: 0, top: 0, width: 0, height: 0 })
-const readerMenu = ref<{ x: number; y: number; lineUid: string } | null>(null)
+const readerMenu = ref<{ x: number; y: number; lineUid: string; hiddenBlock?: HiddenBlock } | null>(null)
 const readerMenuEl = ref<HTMLElement | null>(null)
 const readerMenuReady = ref(false)
+const hiddenBlocks = ref<HiddenBlock[]>([])
+const showHiddenContent = ref(false)
+const hiddenBusy = ref(false)
 const textDialog = ref<null | {
   loading: boolean; saving: boolean; error: string; lineUid: string; speakerLabel: string; gidx: number
   rawText: string; rawSpeaker: string; sourcePath: string; sourceLineStart: number; sourceLineEnd: number
@@ -112,6 +125,7 @@ let stateReportTimer: number | undefined
 let searchTimer: number | undefined
 let flashTimer: number | undefined
 let searchSeq = 0
+let hiddenBlocksSeq = 0
 let loadSeq = 0
 let suppressScroll = false
 let raf = 0
@@ -149,13 +163,49 @@ const hasRange = computed(() => selectionLines.value.length > 0)
 const selectedCount = computed(() => selectionLines.value.length)
 const selectedCharCount = computed(() => selectionLines.value.reduce((sum, l) => sum + Number(l.char_count || 0), 0))
 const selectedSingleLine = computed<LineData | null>(() => (hasRange.value && selectionLines.value.length === 1 ? selectionLines.value[0] : null))
+const selectedVisibleLines = computed(() => selectionLines.value.filter((line) => !line.hidden))
+const selectedHiddenLines = computed(() => selectionLines.value.filter((line) => line.hidden))
 const canViewCharacter = computed(() => !!selectedSingleLine.value && !selectedSingleLine.value.speaker?.is_special)
+const hiddenCount = computed(() => hiddenBlocks.value.reduce((sum, block) => sum + Number(block.count || 0), 0))
+const visibleTotal = computed(() => Math.max(0, totalLines.value - hiddenCount.value))
 const selectionAfterUid = computed<string | null>(() => {
   if (rangeLo.value >= 0) return lines.value[rangeHi.value + 1]?.line_uid || null
   return detachedSelection.value?.afterUid ?? null
 })
 const tokens = computed(() => searchInput.value.trim().split(/\s+/).filter(Boolean))
 const searchVisible = computed(() => tokens.value.length > 0 && showSearchResults.value)
+
+type DisplayRow =
+  | { kind: 'line'; line: LineData; index: number }
+  | { kind: 'hidden'; block: HiddenBlock; key: string }
+
+/** Collapse consecutive hidden lines into one placeholder, unless revealed. */
+const displayRows = computed<DisplayRow[]>(() => {
+  if (showHiddenContent.value) return lines.value.map((line, index) => ({ kind: 'line', line, index }))
+  const out: DisplayRow[] = []
+  let i = 0
+  while (i < lines.value.length) {
+    const line = lines.value[i]
+    if (!line.hidden) {
+      out.push({ kind: 'line', line, index: i })
+      i += 1
+      continue
+    }
+    let j = i + 1
+    while (j < lines.value.length && lines.value[j].hidden) j += 1
+    const first = lines.value[i]
+    const last = lines.value[j - 1]
+    const known = hiddenBlocks.value.find((block) => block.first_gidx <= first.gidx && block.last_gidx >= last.gidx)
+    const block: HiddenBlock = known || {
+      first_line_uid: first.line_uid, last_line_uid: last.line_uid,
+      first_gidx: first.gidx, last_gidx: last.gidx,
+      count: j - i, line_uids: lines.value.slice(i, j).map((item) => item.line_uid),
+    }
+    out.push({ kind: 'hidden', block, key: `hidden:${block.first_line_uid}` })
+    i = j
+  }
+  return out
+})
 const markersByUid = computed<Record<string, SceneMarker[]>>(() => {
   const out: Record<string, SceneMarker[]> = {}
   if (!sceneMarkers.value.length) return out
@@ -244,9 +294,144 @@ async function refreshBookmarkFlags() {
   } catch { /* 保持当前横幅显示，下次窗口载入会再取 */ }
 }
 
+async function loadHiddenBlocks() {
+  const chapter = props.chapter
+  if (!chapter) { hiddenBlocks.value = []; return }
+  const seq = ++hiddenBlocksSeq
+  try {
+    const res = await api.get<{ blocks: HiddenBlock[] }>(`/api/games/${props.game.id}/hidden-lines`, { chapter_id: chapter.id })
+    if (seq !== hiddenBlocksSeq || !props.chapter || props.chapter.id !== chapter.id) return
+    hiddenBlocks.value = Array.isArray(res.blocks) ? res.blocks : []
+  } catch { /* 占位行仍按已加载隐藏行显示；跳转与全部显示保持可用 */ }
+}
+
+function toggleHiddenContent() {
+  showHiddenContent.value = !showHiddenContent.value
+  readerMenu.value = null
+}
+
+function openHiddenBlockMenu(e: MouseEvent, block: HiddenBlock) {
+  readerMenuReady.value = false
+  readerMenu.value = { x: e.clientX, y: e.clientY, lineUid: '', hiddenBlock: block }
+  void nextTick(() => {
+    if (!readerMenu.value?.hiddenBlock) return
+    const pos = fitMenuPosition(readerMenuEl.value, e.clientX, e.clientY)
+    readerMenu.value = { ...readerMenu.value, ...pos }
+    readerMenuReady.value = true
+  })
+}
+
+function unhideHiddenBlockFromMenu() {
+  const block = readerMenu.value?.hiddenBlock
+  if (block) void unhideHiddenBlock(block)
+}
+
+async function hideSelectedLines() {
+  if (hiddenBusy.value || !props.chapter) return
+  const targets = selectedVisibleLines.value
+  if (!targets.length) return
+  const uids = targets.map((line) => line.line_uid)
+  readerMenu.value = null
+  hiddenBusy.value = true
+  try {
+    await api.post('/api/hidden-lines', { game_id: props.game.id, line_uids: uids, hidden: true })
+    const hiddenSet = new Set(uids)
+    lines.value = lines.value.map((line) => hiddenSet.has(line.line_uid) ? { ...line, hidden: true } : line)
+    showHiddenContent.value = false
+    cancelSelection(false)
+    await loadHiddenBlocks()
+    scheduleReadingStateReport(0)
+    emit('hidden-changed')
+    v3Toast(`已隐藏 ${uids.length} 句台词`)
+  } catch (e) { v3Toast(errorMessage(e), 'error') }
+  finally { hiddenBusy.value = false }
+}
+
+async function unhideLines(uids: string[]) {
+  if (hiddenBusy.value || !props.chapter || !uids.length) return
+  readerMenu.value = null
+  hiddenBusy.value = true
+  try {
+    await api.post('/api/hidden-lines', { game_id: props.game.id, line_uids: uids, hidden: false })
+    const shown = new Set(uids)
+    lines.value = lines.value.map((line) => shown.has(line.line_uid) ? { ...line, hidden: false } : line)
+    await loadHiddenBlocks()
+    emit('hidden-changed')
+    v3Toast(`已显示 ${uids.length} 句台词`, 'info')
+  } catch (e) { v3Toast(errorMessage(e), 'error') }
+  finally { hiddenBusy.value = false }
+}
+
+async function unhideHiddenBlock(block: HiddenBlock) {
+  await unhideLines(block.line_uids)
+}
+
+async function unhideSelectedLines() {
+  await unhideLines(selectedHiddenLines.value.map((line) => line.line_uid))
+}
+
+async function showAllHiddenLines() {
+  if (hiddenBusy.value || !props.chapter) return
+  hiddenBusy.value = true
+  readerMenu.value = null
+  try {
+    const res = await api.post<{ shown: number }>('/api/hidden-lines/show-all', { game_id: props.game.id })
+    lines.value = lines.value.map((line) => line.hidden ? { ...line, hidden: false } : line)
+    hiddenBlocks.value = []
+    await nextTick()
+    scheduleReadingStateReport(0)
+    emit('hidden-changed')
+    v3Toast(res.shown ? `已显示 ${res.shown} 句台词` : '没有需要显示的隐藏台词', 'info')
+  } catch (e) { v3Toast(errorMessage(e), 'error') }
+  finally { hiddenBusy.value = false }
+}
+
+function currentViewportGidx(): number {
+  const el = scrollEl.value
+  if (!el) return -1
+  const top = el.getBoundingClientRect().top
+  for (const node of Array.from(el.querySelectorAll<HTMLElement>('.reader-line, .hidden-lines-placeholder'))) {
+    const rect = node.getBoundingClientRect()
+    if (rect.bottom <= top + 1) continue
+    const gidx = Number(node.dataset.gidx)
+    if (Number.isFinite(gidx)) return gidx
+  }
+  return lines.value.length ? lines.value[lines.value.length - 1].gidx : -1
+}
+
+async function jumpToNextHidden() {
+  if (hiddenBusy.value || !props.chapter) return
+  const blocks = hiddenBlocks.value
+  if (!blocks.length) { v3Toast('本章没有隐藏台词', 'info'); return }
+  const current = currentViewportGidx()
+  const target = blocks.find((block) => block.first_gidx > current) || blocks[0]
+  hiddenBusy.value = true
+  try {
+    if (!lines.value.some((line) => line.line_uid === target.first_line_uid)) {
+      await loadLines(target.first_line_uid)
+      applyRestoredCursor(null)
+      await nextTick()
+    }
+    let el: HTMLElement | null = null
+    if (showHiddenContent.value) {
+      el = document.getElementById(`ws-line-${target.first_line_uid}`)
+    } else {
+      const candidates = Array.from(scrollEl.value?.querySelectorAll<HTMLElement>('[data-hidden-first]') || [])
+      el = candidates.find((node) => node.dataset.hiddenFirst === target.first_line_uid) || null
+    }
+    if (el) {
+      suppressScroll = true
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      window.setTimeout(() => { suppressScroll = false }, 520)
+    }
+    if (showHiddenContent.value) flash(target.first_line_uid)
+  } catch (e) { v3Toast(errorMessage(e), 'error') }
+  finally { hiddenBusy.value = false }
+}
+
 async function loadLines(target?: string, preserveSelection = false, forceTop = false) {
   if (!props.chapter) {
-    lines.value = []; totalLines.value = 0; startIndex.value = 0; hasBefore.value = false; hasAfter.value = false; loading.value = false; return
+    lines.value = []; totalLines.value = 0; startIndex.value = 0; hasBefore.value = false; hasAfter.value = false; loading.value = false; hiddenBlocks.value = []; return
   }
   if (!preserveSelection) cancelSelection(false)
   const seq = ++loadSeq
@@ -268,6 +453,7 @@ async function loadLines(target?: string, preserveSelection = false, forceTop = 
     startIndex.value = res.start_index
     hasBefore.value = res.has_more_before
     hasAfter.value = res.has_more_after
+    void loadHiddenBlocks()
     const found = lines.value.find((l) => l.line_uid === wanted)
     const targetLine = found || lines.value[0] || null
     if (!preserveSelection) {
@@ -311,6 +497,18 @@ async function loadLines(target?: string, preserveSelection = false, forceTop = 
     }
   } catch (e) { if (seq === loadSeq) error.value = errorMessage(e) }
   finally { if (seq === loadSeq) loading.value = false }
+}
+
+function hiddenAnchorElement(uid: string): HTMLElement | null {
+  const line = lines.value.find((item) => item.line_uid === uid)
+  if (!line?.hidden || showHiddenContent.value) return null
+  const el = scrollEl.value
+  if (!el) return null
+  return Array.from(el.querySelectorAll<HTMLElement>('.hidden-lines-placeholder')).find((node) => {
+    const first = Number(node.dataset.gidx)
+    const last = Number(node.dataset.hiddenGidxEnd)
+    return Number.isFinite(first) && Number.isFinite(last) && line.gidx >= first && line.gidx <= last
+  }) || null
 }
 
 async function loadAfter() {
@@ -370,7 +568,7 @@ function scrollToUid(uid: string, smooth = true) {
   if (!uid) return
   suppressScroll = true
   nextTick(() => {
-    const el = document.getElementById(`ws-line-${uid}`)
+    const el = document.getElementById(`ws-line-${uid}`) || hiddenAnchorElement(uid)
     el?.scrollIntoView({ block: 'center', behavior: smooth ? 'smooth' : 'auto' })
     window.setTimeout(() => { suppressScroll = false }, smooth ? 520 : 180)
   })
@@ -380,7 +578,7 @@ function scrollToReadingAnchor(uid: string, ratio = 0.5) {
   suppressScroll = true
   nextTick(() => {
     const el = scrollEl.value
-    const row = document.getElementById(`ws-line-${uid}`)
+    const row = document.getElementById(`ws-line-${uid}`) || hiddenAnchorElement(uid)
     if (el && row) {
       const box = el.getBoundingClientRect()
       const line = row.getBoundingClientRect()
@@ -417,7 +615,7 @@ function measureReadingState(): ReadingSnapshot | null {
     if (row && !el.contains(row)) row = null
     if (!row) {
       const rows = Array.from(el.querySelectorAll<HTMLElement>('.reader-line'))
-      row = rows.find((r) => r.getBoundingClientRect().bottom > anchorY) || rows[0] || null
+      row = rows.find((r) => r.getBoundingClientRect().bottom > anchorY) || rows[rows.length - 1] || null
     }
     if (row) {
       anchorUid = row.getAttribute('data-line-uid')
@@ -848,7 +1046,12 @@ async function submitScene() {
 
 async function jumpToUid(uid: string) {
   if (!uid) return
-  if (!lines.value.some((l) => l.line_uid === uid)) { await loadLines(uid); return }
+  if (!lines.value.some((l) => l.line_uid === uid)) await loadLines(uid)
+  const target = lines.value.find((line) => line.line_uid === uid)
+  if (target?.hidden && !showHiddenContent.value) {
+    showHiddenContent.value = true
+    await nextTick()
+  }
   activeUid.value = uid
   selectionAnchorUid.value = uid
   rangeStartUid.value = uid
@@ -941,6 +1144,13 @@ function restoreSearch() {
 function selectChapter(chapterId: string) { emit('select-chapter', chapterId) }
 function progressOf(chapterId: string): boolean { return !!props.progressByChapter?.[chapterId] }
 
+function nextVisibleIndex(from: number, step: 1 | -1): number {
+  for (let i = from; i >= 0 && i < lines.value.length; i += step) {
+    if (showHiddenContent.value || !lines.value[i].hidden) return i
+  }
+  return -1
+}
+
 async function onKey(e: KeyboardEvent) {
   if (!props.chapter || searchVisible.value || sceneModalOpen.value || bookmarkOpen.value || textDialog.value) return
   const tag = (e.target as HTMLElement)?.tagName
@@ -961,16 +1171,17 @@ async function onKey(e: KeyboardEvent) {
     return
   }
   if (e.key === ']') {
-    if (activeIndex.value < 0 && lines.value.length) {
-      e.preventDefault(); await jumpToUid(lines.value[0].line_uid)
-    } else if (activeIndex.value >= 0 && activeIndex.value < lines.value.length - 1) {
-      e.preventDefault(); await jumpToUid(lines.value[activeIndex.value + 1].line_uid)
-    } else if (hasAfter.value) {
-      e.preventDefault(); await loadAfter()
-      if (activeIndex.value >= 0 && activeIndex.value < lines.value.length - 1) await jumpToUid(lines.value[activeIndex.value + 1].line_uid)
+    const start = activeIndex.value < 0 ? 0 : activeIndex.value + 1
+    let idx = nextVisibleIndex(start, 1)
+    if (idx < 0 && hasAfter.value) {
+      e.preventDefault()
+      await loadAfter()
+      idx = nextVisibleIndex(start, 1)
     }
-  } else if (e.key === '[' && activeIndex.value > 0) {
-    e.preventDefault(); await jumpToUid(lines.value[activeIndex.value - 1].line_uid)
+    if (idx >= 0) { e.preventDefault(); await jumpToUid(lines.value[idx].line_uid) }
+  } else if (e.key === '[') {
+    const idx = nextVisibleIndex(activeIndex.value - 1, -1)
+    if (idx >= 0) { e.preventDefault(); await jumpToUid(lines.value[idx].line_uid) }
   }
 }
 
@@ -994,6 +1205,7 @@ onMounted(() => {
 defineExpose({ measureReadingState })
 onBeforeUnmount(() => {
   loadSeq++
+  hiddenBlocksSeq++
   window.removeEventListener('keydown', onKey)
   document.removeEventListener('click', onDocumentClick)
   document.removeEventListener('contextmenu', onDocumentContextMenu, true)
@@ -1033,6 +1245,9 @@ onBeforeUnmount(() => {
         <button type="button" class="icon-btn" title="查看角色" aria-label="查看角色" :disabled="!canViewCharacter" @click="viewSelectedCharacter"><UserRound :size="17" /></button>
         <button type="button" class="icon-btn" title="回到章节顶部" aria-label="回到章节顶部" @click="goToChapterTop"><ArrowUpToLine :size="17" /></button>
         <button type="button" class="icon-btn" title="前往章节末尾" aria-label="前往章节末尾" @click="goToChapterEnd"><ArrowDownToLine :size="17" /></button>
+        <button type="button" class="icon-btn" :class="{ 'is-active': showHiddenContent }" :title="showHiddenContent ? '隐藏/显示：折叠隐藏台词' : '隐藏/显示：显示已隐藏台词'" aria-label="隐藏/显示" :disabled="hiddenBusy || !hiddenBlocks.length" @click="toggleHiddenContent"><Eye v-if="showHiddenContent" :size="17" /><EyeOff v-else :size="17" /></button>
+        <button type="button" class="icon-btn" title="跳转到下一个隐藏位置" aria-label="跳转到下一个隐藏位置" :disabled="hiddenBusy || !hiddenBlocks.length" @click="jumpToNextHidden"><ChevronsDown :size="17" /></button>
+        <button type="button" class="icon-btn" title="全部显示（本作品）" aria-label="全部显示" :disabled="hiddenBusy || !hiddenBlocks.length" @click="showAllHiddenLines"><RotateCcw :size="16" /></button>
         <span class="toolbar-divider" />
       </template>
       <span class="core-toolbar-spacer" />
@@ -1121,23 +1336,31 @@ onBeforeUnmount(() => {
           </div>
           <div class="line-list">
             <div v-if="hasBefore" class="edge-loader">{{ loadingBefore ? '正在加载上文…' : '' }}</div>
-            <div
-              v-for="(line, idx) in lines" :key="line.line_uid" :id="`ws-line-${line.line_uid}`" :data-line-uid="line.line_uid"
-              class="reader-line" :class="[`kind-${line.kind}`, { 'is-active': activeUid === line.line_uid, 'is-flash': flashUid === line.line_uid, 'in-range': rangeLo >= 0 && idx >= rangeLo && idx <= rangeHi, 'has-scene-bg': showSceneBackground && markersByUid[line.line_uid]?.length }]"
-              :style="{ '--scene-color': markersByUid[line.line_uid]?.[0]?.color || 'transparent' }"
-              @click="selectLine(line, $event)"
-            >
-              <span class="line-speaker" :style="{ color: speakerColor(line) }">
-                <template v-if="line.kind === 'narration'">{{ showNarrationLabel ? '旁白' : '' }}</template>
-                <template v-else-if="line.kind === 'system'">系统</template>
-                <template v-else>{{ line.speaker_label }}</template>
-              </span>
-              <span class="line-text"><LineText :text="line.text" :ruby="line.ruby" :show-ruby="false" :protagonist-name="game.protagonist_name" /></span>
-              <span class="line-number"><Bookmark v-if="line.bookmarked" :size="11" class="line-bookmark-mark" fill="currentColor" aria-label="已收藏" /><span class="line-index">{{ line.gidx + 1 }}</span></span>
-              <span v-if="markersByUid[line.line_uid]?.length" class="line-scene-line" :style="sceneLineStyle(line)" :title="`场景：${markersByUid[line.line_uid][0].name}`"></span>
-            </div>
+            <template v-for="row in displayRows" :key="row.kind === 'line' ? `line:${row.line.line_uid}` : row.key">
+              <div
+                v-if="row.kind === 'line'"
+                :id="`ws-line-${row.line.line_uid}`" :data-line-uid="row.line.line_uid" :data-gidx="row.line.gidx"
+                class="reader-line" :class="[`kind-${row.line.kind}`, { 'is-active': activeUid === row.line.line_uid, 'is-flash': flashUid === row.line.line_uid, 'in-range': rangeLo >= 0 && row.index >= rangeLo && row.index <= rangeHi, 'has-scene-bg': showSceneBackground && markersByUid[row.line.line_uid]?.length, 'is-hidden-line': row.line.hidden }]"
+                :style="{ '--scene-color': markersByUid[row.line.line_uid]?.[0]?.color || 'transparent' }"
+                @click="selectLine(row.line, $event)"
+              >
+                <span class="line-speaker" :style="{ color: speakerColor(row.line) }">
+                  <template v-if="row.line.kind === 'narration'">{{ showNarrationLabel ? '旁白' : '' }}</template>
+                  <template v-else-if="row.line.kind === 'system'">系统</template>
+                  <template v-else>{{ row.line.speaker_label }}</template>
+                </span>
+                <span class="line-text"><LineText :text="row.line.text" :ruby="row.line.ruby" :show-ruby="false" :protagonist-name="game.protagonist_name" /></span>
+                <span class="line-number"><span v-if="row.line.hidden" class="line-hidden-label">隐藏</span><Bookmark v-if="row.line.bookmarked" :size="11" class="line-bookmark-mark" fill="currentColor" aria-label="已收藏" /><span class="line-index">{{ row.line.gidx + 1 }}</span></span>
+                <span v-if="markersByUid[row.line.line_uid]?.length" class="line-scene-line" :style="sceneLineStyle(row.line)" :title="`场景：${markersByUid[row.line.line_uid][0].name}`"></span>
+              </div>
+              <div v-else class="hidden-lines-placeholder" :data-hidden-first="row.block.first_line_uid" :data-gidx="row.block.first_gidx" :data-hidden-gidx-end="row.block.last_gidx" @contextmenu.stop.prevent="openHiddenBlockMenu($event, row.block)">
+                <EyeOff :size="13" />
+                <span>已隐藏 {{ row.block.count }} 句台词</span>
+                <small>右键解除隐藏</small>
+              </div>
+            </template>
             <div v-if="hasAfter" class="edge-loader">{{ loadingAfter ? '正在加载下文…' : '' }}</div>
-            <div v-if="!hasBefore && !hasAfter && lines.length" class="edge-end">已到本章末尾 · 共 {{ totalLines.toLocaleString() }} 句</div>
+            <div v-if="!hasBefore && !hasAfter && lines.length" class="edge-end">已到本章末尾 · 共 {{ visibleTotal.toLocaleString() }} 句</div>
           </div>
         </div>
       </div>
@@ -1212,11 +1435,18 @@ onBeforeUnmount(() => {
     </Modal>
     <div v-if="readerMenu" class="reader-menu-backdrop" @click="readerMenu = null" @contextmenu.prevent="readerMenu = null"></div>
     <div v-if="readerMenu" ref="readerMenuEl" class="reader-context-menu" :style="{ left: `${readerMenu.x}px`, top: `${readerMenu.y}px`, visibility: readerMenuReady ? 'visible' : 'hidden' }" @click.stop>
-      <button type="button" @click="copySelectedDialogue">复制对话</button>
-      <button type="button" @click="createSceneFromMenu">创建场景</button>
-      <button type="button" :disabled="!selectedSingleLine" @click="bookmarkSelectedLine">加入收藏</button>
-      <button type="button" :disabled="!selectedSingleLine" @click="openSelectedTextDialog">查看原句</button>
-      <button type="button" :disabled="!canViewCharacter" @click="viewCharacterFromMenu">查看角色</button>
+      <template v-if="readerMenu.hiddenBlock">
+        <button type="button" @click="unhideHiddenBlockFromMenu">显示这 {{ readerMenu.hiddenBlock.count }} 句台词</button>
+      </template>
+      <template v-else>
+        <button type="button" @click="copySelectedDialogue">复制对话</button>
+        <button type="button" @click="createSceneFromMenu">创建场景</button>
+        <button v-if="selectedVisibleLines.length" type="button" @click="hideSelectedLines">隐藏所选 {{ selectedVisibleLines.length }} 句</button>
+        <button v-if="selectedHiddenLines.length" type="button" @click="unhideSelectedLines">显示所选 {{ selectedHiddenLines.length }} 句</button>
+        <button type="button" :disabled="!selectedSingleLine" @click="bookmarkSelectedLine">加入收藏</button>
+        <button type="button" :disabled="!selectedSingleLine" @click="openSelectedTextDialog">查看原句</button>
+        <button type="button" :disabled="!canViewCharacter" @click="viewCharacterFromMenu">查看角色</button>
+      </template>
     </div>
     <div v-if="boxSelecting" class="marquee-box" :style="{ left: `${boxRect.left}px`, top: `${boxRect.top}px`, width: `${boxRect.width}px`, height: `${boxRect.height}px` }"></div>
   </div>
@@ -1255,6 +1485,11 @@ onBeforeUnmount(() => {
 .reader-line { position: relative; display: grid; grid-template-columns: 82px minmax(0, 1fr) 38px; align-items: start; gap: 8px; padding: 10px 17px 11px 8px; border-radius: var(--radius); border-left: 2px solid transparent; cursor: default; user-select: none; transition: background .15s ease, border-color .15s ease; scroll-margin-top: 90px; }
 .reader-line:hover { background-color: var(--surface-2); }
 .reader-line.is-flash { animation: flash-line 1.5s ease both; }
+.reader-line.is-hidden-line { opacity: .55; border-left: 1px dashed var(--accent); }
+.reader-line.is-hidden-line:hover { opacity: .82; }
+.hidden-lines-placeholder { display: flex; align-items: center; justify-content: center; gap: 6px; margin: 4px 17px 4px 8px; padding: 9px 12px; border: 1px dashed var(--border-strong); border-radius: 6px; color: var(--muted); font-size: 10px; user-select: none; }
+.hidden-lines-placeholder:hover { background: var(--surface-2); color: var(--text-2); }
+.hidden-lines-placeholder small { color: var(--faint); font-size: 9px; }
 .reader-line.in-range { background-color: transparent; background-image: linear-gradient(var(--selection), var(--selection)); }
 .reader-line.in-range:hover { background-color: transparent; }
 .reader-line.has-scene-bg { background-color: color-mix(in srgb, var(--scene-color) 15%, transparent); }
@@ -1271,6 +1506,8 @@ onBeforeUnmount(() => {
 .line-number { display: flex; align-items: flex-start; justify-content: flex-end; gap: 4px; margin-top: 6px; }
 .line-bookmark-mark { flex: 0 0 auto; margin-top: 1px; color: var(--accent); opacity: .9; }
 .line-index { text-align: right; color: var(--faint); font-family: var(--font-mono); font-size: 9px; user-select: none; opacity: .65; }
+.line-number { flex-wrap: wrap; row-gap: 1px; }
+.line-hidden-label { flex: 0 0 100%; text-align: right; color: var(--accent); font-size: 8px; line-height: 1.3; }
 .edge-loader { min-height: 22px; display: flex; align-items: center; justify-content: center; color: var(--faint); font-size: 9px; }
 .edge-end { padding: 18px 0 2px; text-align: center; color: var(--faint); font-size: 9px; letter-spacing: .03em; }
 .game-overview { flex: 1; min-height: 0; overflow-y: auto; padding: 38px clamp(24px, 5vw, 70px) 50px; }

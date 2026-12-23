@@ -7,6 +7,7 @@ import sqlite3
 from typing import Any, Dict, Optional
 
 from .db import utcnow
+from .line_visibility import not_hidden
 from .store import LibraryStore, game_conn, shared_conn
 
 
@@ -52,12 +53,12 @@ def refresh_game_catalog(source: Any, game_id: str) -> Optional[Dict[str, Any]]:
     if not conn.execute("SELECT 1 FROM games WHERE id=?", (game_id,)).fetchone():
         return None
     line = conn.execute(
-        """
+        f"""
         SELECT COUNT(*) AS n, COALESCE(SUM(char_count),0) AS chars,
                COALESCE(SUM(CASE WHEN kind='dialogue' THEN 1 ELSE 0 END),0) AS dialogue,
                COALESCE(SUM(CASE WHEN kind='narration' THEN 1 ELSE 0 END),0) AS narration,
                COALESCE(SUM(CASE WHEN needs_review=1 THEN 1 ELSE 0 END),0) AS review
-        FROM lines WHERE game_id=?
+        FROM lines WHERE game_id=? AND {not_hidden('lines')}
         """,
         (game_id,),
     ).fetchone()
@@ -67,13 +68,13 @@ def refresh_game_catalog(source: Any, game_id: str) -> Optional[Dict[str, Any]]:
         (game_id,),
     ).fetchone()[0]
     top_rows = conn.execute(
-        """
-        SELECT c.id, COALESCE(NULLIF(c.custom_name,''), c.canonical_name) AS name, c.color, s.line_count
-        FROM speaker_stats s JOIN characters c ON c.game_id=s.game_id AND c.id=s.character_id
-        WHERE s.game_id=? AND s.scope_type='game' AND s.scope_id=? AND c.is_special=0
-        ORDER BY s.line_count DESC LIMIT 4
+        f"""
+        SELECT c.id, COALESCE(NULLIF(c.custom_name,''), c.canonical_name) AS name, c.color, COUNT(*) AS line_count
+        FROM lines l JOIN characters c ON c.game_id=l.game_id AND c.id=l.speaker_id
+        WHERE l.game_id=? AND c.is_special=0 AND {not_hidden('l')}
+        GROUP BY c.id ORDER BY line_count DESC LIMIT 4
         """,
-        (game_id, game_id),
+        (game_id,),
     ).fetchall()
     top_speakers = [dict(r) for r in top_rows]
     summary = {
