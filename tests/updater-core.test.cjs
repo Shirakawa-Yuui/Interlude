@@ -37,9 +37,41 @@ async function main() {
   const offline = createUpdateService({
     currentVersion: '1.0.2',
     manifestUrl,
+    retryDelayMs: 0,
     fetchImpl: async () => { throw new Error('network down') },
   })
   await assert.rejects(() => offline.checkUpdate(), /检查更新失败/)
+
+  let transientCalls = []
+  const transient = createUpdateService({
+    currentVersion: '1.0.1',
+    manifestUrl,
+    retryDelayMs: 0,
+    fetchImpl: async (url) => {
+      transientCalls.push(String(url))
+      if (transientCalls.length === 1) {
+        return { ok: false, status: 400, text: async () => '<html>Bad Request</html>' }
+      }
+      return { ok: true, status: 200, json: async () => manifest }
+    },
+  })
+  const recovered = await transient.checkUpdate()
+  assert.equal(recovered.available, true)
+  assert.equal(transientCalls.length, 2)
+  assert.ok(transientCalls[1].includes('_interlude_retry'))
+
+  let failedCalls = 0
+  const stillBad = createUpdateService({
+    currentVersion: '1.0.1',
+    manifestUrl,
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      failedCalls += 1
+      return { ok: false, status: 400, text: async () => '<html>Bad Request</html>' }
+    },
+  })
+  await assert.rejects(() => stillBad.checkUpdate(), /HTTP 400/)
+  assert.equal(failedCalls, 3)
 
   console.log('updater-core check-only tests: OK')
 }
