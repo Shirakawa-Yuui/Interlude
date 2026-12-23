@@ -15,10 +15,12 @@ import sqlite3
 from typing import Any, Dict, List, Optional
 
 from .db import utcnow
+from .line_schema import LINE_V3_SCHEMA, migrate_lines_to_v3
 
 WORK_DB_NAME = "work.sqlite3"
 # v2：工作库只建重表；v1 旧工作库（复制了整份 SCHEMA）需要重新迁移。
-WORK_DB_SCHEMA_VERSION = 2
+WORK_DB_SCHEMA_VERSION = 3
+SUPPORTED_WORK_DB_VERSIONS = (2, 3)
 
 STORAGE_LAYOUT_KEY = "storage_layout"
 AUTO_DISABLED_KEY = "work_db_auto_disabled"
@@ -123,6 +125,13 @@ CREATE TABLE IF NOT EXISTS timeline_buckets (
 );
 """
 
+# Replace the old v2 `lines` table definitions with the normalized v3
+# tables/view/triggers.  The remaining work tables are unchanged.
+_old_lines_schema = WORK_SCHEMA[
+    WORK_SCHEMA.index("CREATE TABLE IF NOT EXISTS lines ("):WORK_SCHEMA.index("-- 中文采用 trigram")
+]
+WORK_SCHEMA = WORK_SCHEMA.replace(_old_lines_schema, LINE_V3_SCHEMA + "\n\n", 1)
+
 # 除 FTS 虚表外，其余工作表都按 game_id 整表复制（analysis_cache 例外，按 key 前缀）。
 _WORK_TABLES = ("lines", "speaker_stats", "timeline_buckets", "analysis_cache")
 
@@ -161,7 +170,7 @@ def is_work_database(path: Path | str) -> bool:
         conn = sqlite3.connect("file:" + p.as_posix() + "?mode=ro", uri=True)
         try:
             version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-            return version == WORK_DB_SCHEMA_VERSION and _work_tables_present(conn)
+            return version in SUPPORTED_WORK_DB_VERSIONS and _work_tables_present(conn)
         finally:
             conn.close()
     except (sqlite3.Error, ValueError, TypeError):
@@ -193,7 +202,7 @@ def open_work_database_at(target: Path | str, shared_db: Optional[Path | str] = 
     conn.row_factory = sqlite3.Row
     try:
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if version != WORK_DB_SCHEMA_VERSION or not _work_tables_present(conn):
+        if version not in SUPPORTED_WORK_DB_VERSIONS or not _work_tables_present(conn):
             raise FileNotFoundError(f"作品工作库未完成迁移或版本过旧：{target}")
         conn.execute("PRAGMA foreign_keys = ON")
         # 新迁移/新建的工作库已是 WAL；旧工作库只在首次需要时切一次，避免每次 open

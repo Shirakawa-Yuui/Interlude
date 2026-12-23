@@ -233,13 +233,6 @@ class StorageOptimizationTests(unittest.TestCase):
             shared.close()
         work = sqlite3.connect(self.library / self.gid / "work.sqlite3")
         try:
-            work.execute("ALTER TABLE lines ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
-            work.execute("DROP INDEX idx_lines_game_gidx")
-            work.execute("DROP INDEX idx_lines_speaker")
-            work.execute("DROP INDEX idx_lines_review")
-            work.execute("CREATE INDEX idx_lines_game_gidx ON lines(game_id, gidx)")
-            work.execute("CREATE INDEX idx_lines_speaker ON lines(game_id, speaker_id, gidx)")
-            work.execute("CREATE INDEX idx_lines_review ON lines(game_id, needs_review, gidx)")
             work.execute(
                 "INSERT INTO analysis_cache(cache_key,fingerprint,payload,updated_at) VALUES (?,?,?,?)",
                 ("old-v3", "f", '{"old": true}', "2026-01-01"),
@@ -261,12 +254,13 @@ class StorageOptimizationTests(unittest.TestCase):
         work = sqlite3.connect(self.library / self.gid / "work.sqlite3")
         try:
             self.assertEqual(work.execute("SELECT count(*) FROM analysis_cache").fetchone()[0], 0)
+            self.assertEqual(work.execute("SELECT type FROM sqlite_master WHERE name='lines'").fetchone()[0], "view")
             columns = [row[1] for row in work.execute("PRAGMA table_info(lines)")]
             self.assertNotIn("created_at", columns)
-            indexes = dict(work.execute("SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name='lines'").fetchall())
-            self.assertIn("ON lines(gidx)", indexes["idx_lines_game_gidx"])
-            self.assertIn("ON lines(speaker_id, gidx)", indexes["idx_lines_speaker"])
-            self.assertIn("ON lines(needs_review, gidx)", indexes["idx_lines_review"])
+            indexes = dict(work.execute("SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name='line_rows'").fetchall())
+            self.assertIn("ON line_rows(gidx)", indexes["idx_lines_game_gidx"])
+            self.assertIn("ON line_rows(speaker_code, gidx)", indexes["idx_lines_speaker"])
+            self.assertIn("ON line_rows(needs_review, gidx)", indexes["idx_lines_review"])
         finally:
             work.close()
 

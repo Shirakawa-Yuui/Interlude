@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ..package_files import compress_jsonl, jsonl_exists
+from .line_schema import migrate_lines_to_v3
 from .store import LibraryStore, WorkDatabaseUnavailable
 from .work_database import work_database_path
 
@@ -138,14 +139,8 @@ def _compact_lines_table(conn: sqlite3.Connection, *, work_db: bool) -> None:
     if "created_at" in columns:
         conn.execute("ALTER TABLE lines DROP COLUMN created_at")
     if work_db:
-        # Each work database belongs to exactly one game, so the game_id prefix
-        # in these three indexes is redundant. Keep scene/route indexes as-is.
-        conn.execute("DROP INDEX IF EXISTS idx_lines_game_gidx")
-        conn.execute("DROP INDEX IF EXISTS idx_lines_speaker")
-        conn.execute("DROP INDEX IF EXISTS idx_lines_review")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_lines_game_gidx ON lines(gidx)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_lines_speaker ON lines(speaker_id, gidx)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_lines_review ON lines(needs_review, gidx)")
+        migrate_lines_to_v3(conn)
+        conn.execute("PRAGMA user_version=3")
 
 
 def _compact_line_directory(shared: sqlite3.Connection) -> None:

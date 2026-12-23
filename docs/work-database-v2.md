@@ -28,9 +28,15 @@
 收藏、阅读进度、自定义场景、台词修改、搜索历史、导入缓存指纹、以及
 `line_directory(line_uid → game_id)` 行归属目录。
 
-工作库只包含重数据（`WORK_DB_SCHEMA_VERSION = 2`）：
+工作库只包含重数据（`WORK_DB_SCHEMA_VERSION = 3`；旧 v2 库在升级维护中自动迁移）：
 
-- `lines` 及其全部索引
+- `line_rows`：真正的台词表，用 `*_code` 整数引用字典表
+- `lines`：兼容旧 SQL 的视图；原列名/列顺序不变，`INSERT/UPDATE/DELETE`
+  由 INSTEAD OF 触发器写回 `line_rows`
+- `line_games / line_routes / line_scenes / line_speakers / line_kinds /
+  line_source_rules / line_source_paths / line_chapter_titles / line_anchor_statuses`
+  字典表（`code,value`）
+- `line_rows` 上的 5 个索引和 `line_uid` 唯一索引
 - `lines_fts`（FTS5 trigram；迁移时保持 rowid 与 `lines.id` 一致）
 - `speaker_stats`
 - `timeline_buckets`

@@ -47,7 +47,7 @@ class WorkDatabaseTests(unittest.TestCase):
             try:
                 self.assertEqual(work.execute("SELECT text FROM lines").fetchone()[0], "测试台词文本")
                 # 工作库只含重表；收藏、台词修改等共享表不复制，也不由空表遮蔽附加的共享库。
-                tables = {r[0] for r in work.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                tables = {r[0] for r in work.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
                 self.assertIn("lines", tables)
                 self.assertIn("lines_fts", tables)
                 self.assertIn("speaker_stats", tables)
