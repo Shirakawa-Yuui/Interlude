@@ -49,6 +49,7 @@ def resolve_scope(
     scope_type: str,
     scope_id: Optional[str] = None,
     columns: str = "*",
+    feature_cache_revision: Optional[int] = None,
 ) -> Scope:
     scope_type = (scope_type or "game").lower()
     game = conn.execute("SELECT * FROM games WHERE id=?", (game_id,)).fetchone()
@@ -82,7 +83,11 @@ def resolve_scope(
         ordered = sorted(rows, key=lambda r: (int(r["ord"]), str(r["id"])))
         oids = [str(r["id"]) for r in ordered]
         marks = ",".join("?" for _ in oids)
-        lines = _line_scope_query(conn, f"game_id=? AND scene_id IN ({marks})", [game_id, *oids], columns)
+        if feature_cache_revision is not None:
+            from .analysis_inputs import load_chapter_lines
+            lines = load_chapter_lines(conn, game_id, oids, feature_cache_revision)
+        else:
+            lines = _line_scope_query(conn, f"game_id=? AND scene_id IN ({marks})", [game_id, *oids], columns)
         names = [str(r["name"]) for r in ordered]
         title = f"已选 {len(oids)} 章：" + "、".join(names[:4]) + ("…" if len(names) > 4 else "")
         return Scope("chapters", ",".join(oids), game_id, title, lines)
@@ -422,9 +427,14 @@ def analysis_payload(
     scope_id: Optional[str],
     requested_buckets: int = 10,
 ) -> Dict[str, Any]:
+    revision_row = conn.execute(
+        "SELECT COALESCE(content_revision,0) FROM games WHERE id=?", (game_id,)
+    ).fetchone()
+    revision = int(revision_row[0]) if revision_row else 0
     scope = resolve_scope(
         conn, game_id, scope_type, scope_id,
         columns="speaker_id, char_count, gidx, line_uid, kind",
+        feature_cache_revision=revision if str(scope_type or "").lower() == "chapters" else None,
     )
     lines = scope.lines
     n = len(lines)

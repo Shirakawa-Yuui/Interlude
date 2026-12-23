@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .analytics import ScopeError, analysis_payload
 from .db import utcnow
 
-CACHE_VERSION = "v4z"
+CACHE_VERSION = "v5r"
 
 
 def _decode_payload(value: Any) -> Dict[str, Any]:
@@ -74,19 +74,11 @@ def analysis_fingerprint(conn: sqlite3.Connection, game_id: str, scope_type: str
     if not desc:
         return None
     st, canonical, where, params = desc
-    line_stats = conn.execute(
-        f"""SELECT COUNT(*) n, COALESCE(MAX(id),0) max_id, COALESCE(SUM(id),0) sum_id,
-                   COALESCE(SUM(char_count),0) sum_chars,
-                   COALESCE(SUM(LENGTH(speaker_id)),0) sum_speaker_len,
-                   COALESCE(SUM(LENGTH(kind)),0) sum_kind_len,
-                   COALESCE(SUM(CASE WHEN kind='dialogue' THEN 1 ELSE 0 END),0) dialogue_n,
-                   COALESCE(SUM(needs_review),0) review_n,
-                   COALESCE(MAX(gidx),0) max_gidx
-            FROM lines WHERE {where}""",
-        params,
-    ).fetchone()
     overrides = conn.execute("SELECT COUNT(*) n, COALESCE(MAX(updated_at),'') mx FROM line_overrides WHERE game_id=?", (game_id,)).fetchone()
-    game = conn.execute("SELECT display_name, updated_at FROM games WHERE id=?", (game_id,)).fetchone()
+    game = conn.execute(
+        "SELECT display_name, updated_at, COALESCE(content_revision,0) AS revision FROM games WHERE id=?",
+        (game_id,),
+    ).fetchone()
     if not game:
         return None
     scenes_meta = [tuple(r) for r in conn.execute("SELECT id, name, updated_at FROM scenes WHERE game_id=? ORDER BY id", (game_id,)).fetchall()]
@@ -94,7 +86,10 @@ def analysis_fingerprint(conn: sqlite3.Connection, game_id: str, scope_type: str
         "SELECT id, canonical_name, COALESCE(custom_name,''), color, is_special, is_builtin FROM characters WHERE game_id=? ORDER BY id", (game_id,)
     ).fetchall()]
     signature = json.dumps({
-        "version": CACHE_VERSION, "scope": [st, canonical], "line": list(line_stats),
+        "version": CACHE_VERSION, "scope": [st, canonical],
+        # content_revision is bumped by every line-affecting write path, so a
+        # cache hit no longer needs to scan/aggregate all selected lines.
+        "revision": int(game["revision"]),
         "overrides": list(overrides), "game": [game["display_name"], game["updated_at"]],
         "scenes": scenes_meta, "chars": chars_meta,
     }, ensure_ascii=False, sort_keys=True, default=str)
@@ -122,5 +117,12 @@ def cached_analysis_payload(conn: sqlite3.Connection, game_id: str, scope_type: 
             """INSERT INTO analysis_cache(cache_key, fingerprint, payload, updated_at) VALUES (?,?,?,?)
                ON CONFLICT(cache_key) DO UPDATE SET fingerprint=excluded.fingerprint, payload=excluded.payload, updated_at=excluded.updated_at""",
             (key, meta["fingerprint"], zlib.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8"), 6), now),
+        )
+        # Older format versions can no longer be hit; drop them for this work
+        # so they do not accumulate after a cache-version upgrade.
+        prefix = game_id + "|"
+        conn.execute(
+            "DELETE FROM analysis_cache WHERE substr(cache_key,1,length(?))=? AND instr(cache_key,?) = 0",
+            (prefix, prefix, f"|{CACHE_VERSION}|"),
         )
     return payload

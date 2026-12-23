@@ -9,13 +9,23 @@
 
 - 对共享库和历史遗留的空 `lines_fts` 执行 FTS5 `optimize`，清掉旧索引块。
 - 对每个工作库执行 `lines_fts optimize`，清掉章节删除/重导留下的 FTS 段。
-- 清空旧版 `v3` 分析缓存；`CACHE_VERSION = v4z` 开始用 zlib 压缩 `analysis_cache.payload`。
+- 清空旧版 `v3` 分析缓存；`analysis_cache.payload` 使用 zlib 压缩（当前 `CACHE_VERSION = v5r`）。
 - `line_directory` 改为 `WITHOUT ROWID`，删除 `idx_line_directory_game` 二级索引；
   按 `line_uid` 的行归属查询不变，按作品清理目录时扫描该表。
 - 删除未使用的 `lines.created_at` 列（约每行 24 字节）；旧 v1 共享库迁移、工作库回退均兼容此差异。
 - 每个工作库是单作品库，`idx_lines_game_gidx` / `idx_lines_speaker` / `idx_lines_review`
   去掉冗余的 `game_id` 前缀后重建。`scene`、`route` 索引保留。
 - 最后对各工作库和共享库 `VACUUM`。维护只跑一次，期间可能占用磁盘和后台时间。
+
+### 分析缓存 v5r 与逐章输入
+
+- 结果缓存指纹使用 `games.content_revision` 校验台词内容，缓存命中不再对所选台词做全量 SUM 扫描；
+  场景/角色/作品元数据仍参与指纹，内容写入路径负责递增 revision。
+- 章节组合（`chapters`）的分析使用按需生成的 `analysis_chapter_inputs`：
+  每章缓存 zlib 压缩的紧凑列 `id/speaker_id/char_count/gidx/line_uid/kind`，拼接后再算统计和峰值。
+  行按 `(gidx,id)` 排序，与旧查询顺序一致；revision 变化时该章输入自动重建。
+- 该表由分析请求懒创建/懒填充，不属于初始 schema，未做过章节分析时不会占用空间。
+  在 v1.1.7-beta1 的 S 数据副本上，138 章全部生成约增加 4.2 MiB payload、总文件 4.36 MiB。
 
 ## 布局
 

@@ -427,6 +427,10 @@ def delete_chapter(source: Any, library_dir: Path | str, config_dir: Path | str,
     conn.execute("DELETE FROM timeline_buckets WHERE game_id=?", (gid,))
     conn.execute("DELETE FROM analysis_cache WHERE cache_key LIKE ?", (gid + "%",))
     try:
+        conn.execute("DELETE FROM analysis_chapter_inputs WHERE game_id=? AND scene_id=?", (gid, chapter_id))
+    except sqlite3.OperationalError:
+        pass
+    try:
         rebind_user_anchors(conn, gid)
     except Exception:
         pass

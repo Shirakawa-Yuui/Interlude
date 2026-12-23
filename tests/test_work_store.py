@@ -227,6 +227,31 @@ class WorkStoreTests(unittest.TestCase):
         self.assertEqual(self.client.get(url, params={"q": "%"}).json()["total"], 0)
         self.assertEqual(self.client.get(url).json()["total"], 2)
 
+    def test_analysis_cache_revision_and_chapter_inputs(self):
+        url = "/api/analysis?game_id=g1&scope_type=game&buckets=5"
+        first = self.client.get(url)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertFalse(first.json()["cache_hit"])
+        self.assertTrue(self.client.get(url).json()["cache_hit"])
+        r = self.client.patch("/api/lines/L1_aaaaaa/text", json={"text": "更新后的星光照耀山谷"})
+        self.assertEqual(r.status_code, 200, r.text)
+        changed = self.client.get(url)
+        self.assertFalse(changed.json()["cache_hit"])
+        self.assertNotEqual(changed.json()["totals"]["chars"], first.json()["totals"]["chars"])
+
+        url = "/api/analysis?game_id=g1&scope_type=chapters&scope_id=s1,s2&buckets=5"
+        r = self.client.get(url)
+        self.assertEqual(r.status_code, 200, r.text)
+        conn = sqlite3.connect(self.db)
+        try:
+            rows = conn.execute(
+                "SELECT scene_id,content_revision FROM analysis_chapter_inputs WHERE game_id=? ORDER BY scene_id",
+                ("g1",),
+            ).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual([row[0] for row in rows], ["s1", "s2"])
+
     def _snapshot(self, client: TestClient) -> dict:
         calls = {
             "health": ("get", "/api/health", None),
