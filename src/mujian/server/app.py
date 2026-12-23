@@ -1340,21 +1340,27 @@ def create_app(
         character_id: str,
         offset: int = Query(0, ge=0),
         limit: int = Query(50, ge=1, le=300),
+        q: str = Query(""),
         store=Depends(get_store),
     ):
         _require_game(store.shared, game_id)
         conn = store.for_game(game_id)
         _one_character(conn, game_id, character_id)
+        keyword = q.strip()
+        where = "game_id=? AND speaker_id=?"
+        params: List[Any] = [game_id, character_id]
+        if keyword:
+            escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            where += " AND text LIKE ? ESCAPE '\\'"
+            params.append(f"%{escaped}%")
         total = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM lines WHERE game_id=? AND speaker_id=?", (game_id, character_id)
-            ).fetchone()[0]
+            conn.execute("SELECT COUNT(*) FROM lines WHERE " + where, params).fetchone()[0]
         )
         rows = conn.execute(
-            "SELECT * FROM lines WHERE game_id=? AND speaker_id=? ORDER BY gidx LIMIT ? OFFSET ?",
-            (game_id, character_id, limit, offset),
+            "SELECT * FROM lines WHERE " + where + " ORDER BY gidx LIMIT ? OFFSET ?",
+            [*params, limit, offset],
         ).fetchall()
-        return {"total": total, "offset": offset, "limit": limit, "items": fetch_lines_public(conn, rows)}
+        return {"total": total, "offset": offset, "limit": limit, "q": keyword, "items": fetch_lines_public(conn, rows)}
 
     @app.get("/api/search")
     def api_search(

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ArrowLeft, ArrowRight, Check, Edit3, MessageSquare, Pin, Plus, Users, X } from 'lucide-vue-next'
 import { api, errorMessage } from '../../api'
 import { v3Toast } from '../../v3'
@@ -23,6 +23,10 @@ const actual = computed(() => [...props.characters.filter((c) => !c.is_builtin)]
 const special = computed(() => props.characters.filter((c) => c.is_builtin && c.line_count > 0))
 const page = ref(1)
 const pageSize = 24
+const lineQuery = ref('')
+const jumpPage = ref('1')
+let queryTimer: number | undefined
+let loadSeq = 0
 const lines = ref<LineData[]>([])
 const linesTotal = ref(0)
 const linesLoading = ref(false)
@@ -37,20 +41,29 @@ const pageCount = computed(() => Math.max(1, Math.ceil(linesTotal.value / pageSi
 async function loadLines() {
   const c = active.value
   if (!c) { lines.value = []; linesTotal.value = 0; return }
+  const seq = ++loadSeq
   linesLoading.value = true
   try {
-    const res = await api.get<{ total: number; items: LineData[] }>(`/api/games/${props.game.id}/characters/${c.id}/lines`, {
+    const params: Record<string, string | number> = {
       offset: (page.value - 1) * pageSize, limit: pageSize,
+    }
+    const keyword = lineQuery.value.trim()
+    if (keyword) params.q = keyword
+    const res = await api.get<{ total: number; items: LineData[] }>(`/api/games/${props.game.id}/characters/${c.id}/lines`, {
+      ...params,
     })
+    if (seq !== loadSeq) return
     lines.value = res.items
     linesTotal.value = res.total
-  } catch (e) { v3Toast(errorMessage(e), 'error') }
-  finally { linesLoading.value = false }
+  } catch (e) { if (seq === loadSeq) v3Toast(errorMessage(e), 'error') }
+  finally { if (seq === loadSeq) linesLoading.value = false }
 }
 function applyUpdated(updated: CharacterData) { emit('character-updated', updated) }
 function chooseCharacter(id: string | null) { emit('select-character', id) }
 function onSelect(id: string) { page.value = 1; editOpen.value = false; emit('select-character', id); loadLines() }
-watch(() => props.characterId, () => { page.value = 1; editOpen.value = false; aliasInput.value = ''; loadLines() })
+watch(() => props.characterId, () => { page.value = 1; editOpen.value = false; aliasInput.value = ''; lineQuery.value = ''; loadLines() })
+watch(page, (value) => { jumpPage.value = String(value) })
+onBeforeUnmount(() => { if (queryTimer) window.clearTimeout(queryTimer) })
 
 async function togglePinned() {
   const c = active.value
@@ -111,6 +124,30 @@ function changePage(delta: number) {
   if (n < 1 || n > pageCount.value) return
   page.value = n
   loadLines()
+}
+function scheduleLineSearch() {
+  if (queryTimer) window.clearTimeout(queryTimer)
+  queryTimer = window.setTimeout(() => {
+    page.value = 1
+    jumpPage.value = '1'
+    void loadLines()
+  }, 260)
+}
+function clearLineSearch() {
+  if (queryTimer) window.clearTimeout(queryTimer)
+  lineQuery.value = ''
+  page.value = 1
+  jumpPage.value = '1'
+  void loadLines()
+}
+function jumpToPage() {
+  const value = Number(jumpPage.value)
+  if (!Number.isFinite(value)) return
+  const target = Math.min(pageCount.value, Math.max(1, Math.trunc(value)))
+  jumpPage.value = String(target)
+  if (target === page.value) return
+  page.value = target
+  void loadLines()
 }
 function openLine(line: LineData) {
   emit('open-line', { sceneId: line.scene_id, lineUid: line.line_uid })
@@ -211,6 +248,10 @@ onMounted(async () => {
       </div>
 
       <div class="lines-head"><div><p class="kicker">ALL LINES</p><h3>全部台词 <small>{{ linesTotal.toLocaleString() }}</small></h3></div><span class="faint tiny">第 {{ page }} / {{ pageCount }} 页</span></div>
+      <div class="line-search">
+        <input v-model="lineQuery" class="input" type="search" placeholder="搜索这名角色的台词关键词…" aria-label="搜索角色台词关键词" @input="scheduleLineSearch" @keyup.enter="scheduleLineSearch" />
+        <button v-if="lineQuery" type="button" class="btn btn-sm" aria-label="清除台词搜索" @click="clearLineSearch"><X :size="12" /> 清除</button>
+      </div>
       <div class="character-lines">
         <div v-if="linesLoading" class="loading-block"><span class="spinner" /> 正在加载…</div>
         <div v-else-if="!lines.length" class="empty-state"><div class="empty-icon"><MessageSquare :size="20" /></div><h4>还没有台词</h4><p>暂无台词。</p></div>
@@ -222,6 +263,7 @@ onMounted(async () => {
       </div>
       <div v-if="pageCount > 1" class="pager">
         <button type="button" class="btn btn-sm" :disabled="page <= 1" @click="changePage(-1)">上一页</button><span>{{ page }} / {{ pageCount }}</span><button type="button" class="btn btn-sm" :disabled="page >= pageCount" @click="changePage(1)">下一页</button>
+        <span class="page-jump">跳至 <input v-model="jumpPage" class="input" type="number" min="1" :max="pageCount" aria-label="跳转页码" @keyup.enter="jumpToPage" /> 页 <button type="button" class="btn btn-sm" @click="jumpToPage">跳转</button></span>
       </div>
     </div>
   </div>
@@ -285,6 +327,8 @@ onMounted(async () => {
 .lines-head { display: flex; justify-content: space-between; align-items: flex-end; margin-top: 22px; }
 .lines-head h3 small { margin-left: 4px; font-size: 10px; color: var(--muted); font-weight: 400; }
 .character-lines { margin-top: 8px; }
+.line-search { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.line-search .input { flex: 1; min-width: 0; }
 .char-line { display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 10px 6px; border: 0; border-bottom: 1px solid var(--border); background: transparent; text-align: left; }
 .char-line:hover { background: var(--surface-2); }
 .char-line-index { flex: 0 0 27px; color: var(--faint); font-family: var(--font-mono); font-size: 8.5px; padding-top: 3px; }
@@ -293,6 +337,8 @@ onMounted(async () => {
 .char-line > svg { flex: 0 0 auto; margin-top: 4px; color: var(--faint); }
 .char-line:hover > svg { color: var(--accent); }
 .pager { display: flex; justify-content: center; align-items: center; gap: 10px; margin-top: 15px; color: var(--muted); font-size: 10.5px; }
+.page-jump { display: inline-flex; align-items: center; gap: 5px; margin-left: 10px; }
+.page-jump .input { width: 56px; height: 28px; padding: 3px 6px; text-align: center; }
 @media (max-width: 720px) {
   .cast-grid { grid-template-columns: 1fr; }
   .detail-top { flex-wrap: wrap; }

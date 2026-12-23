@@ -214,6 +214,19 @@ class WorkStoreTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertIsNone(self.client.get("/api/reading/state/latest").json()["state"]["chapter_id"])
 
+    def test_character_lines_keyword_search(self):
+        url = "/api/games/g1/characters/c1/lines"
+        r = self.client.get(url, params={"q": "星光", "limit": 1, "offset": 0})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body["total"], 2)
+        self.assertEqual([x["line_uid"] for x in body["items"]], ["L1_aaaaaa"])
+        r = self.client.get(url, params={"q": "星光", "limit": 1, "offset": 1})
+        self.assertEqual([x["line_uid"] for x in r.json()["items"]], ["L3_aaaaaa"])
+        self.assertEqual(self.client.get(url, params={"q": "不存在的词"}).json()["total"], 0)
+        self.assertEqual(self.client.get(url, params={"q": "%"}).json()["total"], 0)
+        self.assertEqual(self.client.get(url).json()["total"], 2)
+
     def _snapshot(self, client: TestClient) -> dict:
         calls = {
             "health": ("get", "/api/health", None),

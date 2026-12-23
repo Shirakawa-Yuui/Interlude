@@ -475,8 +475,14 @@ async function watchStartupRefresh() {
 }
 function persistLast() { try { if (selectedGameId.value) localStorage.setItem('mujian:v3:last-game', selectedGameId.value) } catch {} }
 
+function captureReadingReturnState() {
+  const live = readerPaneRef.value?.measureReadingState?.() as ReadingSnapshot | null
+  if (live && live.game_id === selectedGameId.value && live.chapter_id) pendingRestoreState.value = live
+}
+
 function setMode(m: Mode) {
   if (mode.value === m) return
+  if (mode.value === 'dialogue' && m !== 'dialogue') captureReadingReturnState()
   if (m === 'analysis') {
     if (selectedChapterId.value && chaptersByGame.value[selectedGameId.value]?.some((s) => s.id === selectedChapterId.value)) {
       selectedAnalysisChapterIds.value = [selectedChapterId.value]
@@ -485,9 +491,13 @@ function setMode(m: Mode) {
       selectedAnalysisChapterIds.value = []
       analysisAnchorId.value = null
     }
-  } else if (m === 'dialogue' && selectedAnalysisChapterIds.value.length) {
-    const ids = selectedAnalysisChapterIds.value
-    selectedChapterId.value = selectedChapterId.value && ids.includes(selectedChapterId.value) ? selectedChapterId.value : ids[0]
+  } else if (m === 'dialogue') {
+    if (pendingRestoreState.value && pendingRestoreState.value.game_id === selectedGameId.value && pendingRestoreState.value.chapter_id) {
+      selectedChapterId.value = pendingRestoreState.value.chapter_id
+    } else if (selectedAnalysisChapterIds.value.length) {
+      const ids = selectedAnalysisChapterIds.value
+      selectedChapterId.value = selectedChapterId.value && ids.includes(selectedChapterId.value) ? selectedChapterId.value : ids[0]
+    }
   }
   mode.value = m; contextMenu.value = null; restoreSearch.value = null; focusLineUid.value = null
   if (m === 'character') {
@@ -531,6 +541,7 @@ function selectChapter(gid: string, cid: string) {
   if (mode.value === 'dialogue') queueReadingSnapshot(baseReadingSnapshot(gid, cid))
 }
 function selectAnalysisChapter(payload: { gameId: string; chapterId: string }) {
+  pendingRestoreState.value = null
   selectedGameId.value = payload.gameId; selectedChapterId.value = null; selectedCharacterId.value = null; activeSceneId.value = null
   selectedAnalysisChapterIds.value = [payload.chapterId]; analysisAnchorId.value = payload.chapterId
   if (!expanded.value.includes(payload.gameId)) expanded.value = [...expanded.value, payload.gameId]
@@ -538,6 +549,7 @@ function selectAnalysisChapter(payload: { gameId: string; chapterId: string }) {
   persistLast()
 }
 function toggleAnalysisChapter(payload: { gameId: string; chapterId: string }) {
+  pendingRestoreState.value = null
   if (selectedGameId.value !== payload.gameId) {
     selectedGameId.value = payload.gameId; selectedChapterId.value = null; selectedCharacterId.value = null; activeSceneId.value = null
     selectedAnalysisChapterIds.value = []
@@ -554,6 +566,7 @@ function toggleAnalysisChapter(payload: { gameId: string; chapterId: string }) {
   persistLast()
 }
 function selectAnalysisRange(payload: { gameId: string; chapterIds: string[] }) {
+  pendingRestoreState.value = null
   selectedGameId.value = payload.gameId; selectedChapterId.value = null; selectedCharacterId.value = null; activeSceneId.value = null
   selectedAnalysisChapterIds.value = [...payload.chapterIds]
   if (!expanded.value.includes(payload.gameId)) expanded.value = [...expanded.value, payload.gameId]
@@ -566,9 +579,9 @@ function selectCharacter(gid: string, cid: string | null) {
   void loadCharacters(gid)
 }
 function onViewCharacter(payload: { gameId: string; characterId: string }) {
+  if (mode.value === 'dialogue') captureReadingReturnState()
   selectedGameId.value = payload.gameId
   selectedCharacterId.value = payload.characterId
-  selectedChapterId.value = null
   activeSceneId.value = null
   selectedAnalysisChapterIds.value = []
   analysisAnchorId.value = null
@@ -616,6 +629,7 @@ async function jumpToLine(lineUid: string, gameId: string, sceneId: string | nul
     if (!gid || !sid) { v3Toast('未找到这句台词。', 'error'); return }
     if (!treeGames.value.some((g) => g.id === gid)) { v3Toast('作品已移除，重新导入后可恢复。', 'info'); return }
   await ensureChapters(gid)
+  pendingRestoreState.value = null
   mode.value = 'dialogue'
   selectedGameId.value = gid; selectedChapterId.value = sid; selectedCharacterId.value = null; activeSceneId.value = null
   selectedAnalysisChapterIds.value = []; analysisAnchorId.value = null
@@ -683,6 +697,12 @@ function onSidebarRenameChapter(payload: { gameId: string; chapterId: string; na
 async function togglePinnedFromContext() {
   const c = contextMenu.value
   if (!c) return
+  if (mode.value === 'dialogue') captureReadingReturnState()
+  const keep = {
+    gameId: selectedGameId.value, chapterId: selectedChapterId.value, characterId: selectedCharacterId.value,
+    sceneId: activeSceneId.value, pending: pendingRestoreState.value,
+    analysisIds: [...selectedAnalysisChapterIds.value], analysisAnchor: analysisAnchorId.value,
+  }
   try {
     if (c.kind === 'game') await api.patch(`/api/games/${c.gameId}`, { is_pinned: !c.pinned })
     else await api.patch(`/api/games/${c.gameId}/chapters/${encodeURIComponent(c.chapterId || '')}`, { is_pinned: !c.pinned })
@@ -692,6 +712,15 @@ async function togglePinnedFromContext() {
       await ensureChapters(c.gameId, true)
     }
     await reloadGames()
+    // A pin toggle only changes sidebar order. It must never act as opening the
+    // clicked game (or returning to a game folder).
+    selectedGameId.value = keep.gameId
+    selectedChapterId.value = keep.chapterId
+    selectedCharacterId.value = keep.characterId
+    activeSceneId.value = keep.sceneId
+    pendingRestoreState.value = keep.pending
+    selectedAnalysisChapterIds.value = keep.analysisIds
+    analysisAnchorId.value = keep.analysisAnchor
     v3Toast(c.pinned ? `已取消置顶：${c.name}` : `已置顶：${c.name}`, 'info')
   } catch (e) { v3Toast(errorMessage(e), 'error') }
 }
