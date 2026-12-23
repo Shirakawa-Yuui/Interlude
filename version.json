@@ -2,7 +2,7 @@
   "name": "幕间",
   "name_en": "Interlude",
   "version": "1.1.7-beta1",
-  "channel": "stable",
+  "channel": "beta",
   "update": {
     "provider": "github",
     "repository": "Shirakawa-Yuui/Interlude",

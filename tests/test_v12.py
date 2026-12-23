@@ -219,14 +219,14 @@ class V12Tests(unittest.TestCase):
                 p.write_text(text, encoding="utf-8")
             out = base / "releases"
             subprocess.run([sys.executable, "-X", "utf8", str(script), "--app-dir", str(app), "--project-root", str(project), "--output-root", str(out)], check=True, capture_output=True)
-            channel = out / "stable"
+            channel = out / "beta"
             version = channel / "1.1.7-beta1"
             latest = json.loads((channel / "latest.json").read_text(encoding="utf-8"))
             version_manifest = json.loads((version / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(latest, version_manifest)
             self.assertEqual(latest["name"], "Interlude")
             self.assertEqual(latest["version"], "1.1.7-beta1")
-            self.assertEqual(latest["channel"], "stable")
+            self.assertEqual(latest["channel"], "beta")
             self.assertEqual(set(latest["components"]), {"shell", "web", "templates", "backend"})
             self.assertEqual(latest["components"]["web"]["target"], "resources/web")
             self.assertEqual(latest["components"]["backend"]["target"], "resources/backend")

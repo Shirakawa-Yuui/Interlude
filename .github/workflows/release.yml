@@ -60,6 +60,8 @@ jobs:
           gh release view $env:TAG --repo $env:REPO --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:TAG @files --repo $env:REPO --clobber
+          } elseif ($env:VERSION -match '-') {
+            gh release create $env:TAG @files --repo $env:REPO --title "幕间 Interlude $env:VERSION" --generate-notes --prerelease
           } else {
             gh release create $env:TAG @files --repo $env:REPO --title "幕间 Interlude $env:VERSION" --generate-notes --latest
           }
