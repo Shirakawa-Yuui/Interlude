@@ -620,6 +620,12 @@ async function onHiddenChanged() {
   try { await reloadGames(undefined, true) }
   catch (e) { v3Toast(errorMessage(e), 'error') }
 }
+function onStaleProgress(p: { chapterId: string }) {
+  const next = { ...progressByChapter.value }
+  if (!(p.chapterId in next)) return
+  delete next[p.chapterId]
+  progressByChapter.value = next
+}
 function onProgressChanged(p: { sceneId: string; lineUid: string }) {
   progressByChapter.value = { ...progressByChapter.value, [p.sceneId]: p.lineUid }
 }
@@ -1125,7 +1131,7 @@ onBeforeUnmount(() => {
               :show-restore-left="leftCollapsed" :show-restore-right="rightCollapsed" :show-narration-label="showNarrationLabel" :show-scene-background="showSceneBackground"
               @restore-left="leftCollapsed = false" @restore-right="rightCollapsed = false"
               @open-line="onReaderOpenLine" @scene-created="onSceneCreated" @progress-changed="onProgressChanged"
-              @reading-state-changed="onReadingStateChanged" @hidden-changed="onHiddenChanged"
+              @reading-state-changed="onReadingStateChanged" @hidden-changed="onHiddenChanged" @stale-progress="onStaleProgress"
               @bookmark-created="onRightChanged" @text-updated="onRightChanged" @view-character="onViewCharacter"
             />
             <CharacterPane

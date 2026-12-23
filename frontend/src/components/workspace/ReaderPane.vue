@@ -4,7 +4,7 @@ import {
   AlignJustify, ArrowDownToLine, ArrowUpToLine, BookOpen, Bookmark, BookmarkPlus, Check, ChevronsDown, Eye, EyeOff, Flag,
   MessageSquare, Moon, PanelLeftOpen, PanelRightOpen, Plus, RotateCcw, Search, Sun, Type, UserRound, X,
 } from 'lucide-vue-next'
-import { api, errorMessage } from '../../api'
+import { api, ApiError, errorMessage } from '../../api'
 import { appState, applyV3Theme, v3Toast } from '../../v3'
 import { addSceneCustomColor, SCENE_COLOR_PRESETS, sceneCustomColors } from '../../sceneColors'
 import type { BuiltScene, CustomScene, LineData, LineWindowResponse, ReaderGame, ReadingSnapshot, SceneMarker } from '../../types'
@@ -45,6 +45,7 @@ const emit = defineEmits<{
   (e: 'progress-changed', payload: { sceneId: string; lineUid: string }): void
   (e: 'reading-state-changed', payload: ReadingSnapshot): void
   (e: 'hidden-changed'): void
+  (e: 'stale-progress', payload: { chapterId: string }): void
   (e: 'restore-left'): void
   (e: 'restore-right'): void
 }>()
@@ -446,7 +447,20 @@ async function loadLines(target?: string, preserveSelection = false, forceTop = 
     const params: Record<string, string | number> = { scene_id: props.chapter.id, before: 60, after: 120 }
     if (wanted) params.around_uid = wanted
     else params.limit = 120
-    const res = await api.get<LineWindowResponse>(`/api/games/${props.game.id}/lines/window`, params)
+    let res: LineWindowResponse
+    try {
+      res = await api.get<LineWindowResponse>(`/api/games/${props.game.id}/lines/window`, params)
+    } catch (e) {
+      // A reimported textpack may have different line UIDs. Ignore an old
+      // progress anchor instead of blocking the whole chapter.
+      if (wanted && !explicitTarget && e instanceof ApiError && e.status === 422 && e.message === '目标台词不在本章内') {
+        const fallbackParams: Record<string, string | number> = { scene_id: props.chapter.id, before: 60, after: 120, limit: 120 }
+        res = await api.get<LineWindowResponse>(`/api/games/${props.game.id}/lines/window`, fallbackParams)
+        emit('stale-progress', { chapterId: props.chapter.id })
+      } else {
+        throw e
+      }
+    }
     if (seq !== loadSeq) return
     lines.value = res.items
     totalLines.value = res.total

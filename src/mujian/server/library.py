@@ -25,6 +25,7 @@ from .containers import ContainerError, extract_zip_safely, write_directory_zip
 from .store import LibraryStore, game_conn, shared_conn
 from .work_database import create_empty_work_database, remove_work_database
 from .read_indexes import bump_game_revision
+from .reader_maintenance import cleanup_stale_game_reader_data, prune_orphan_hidden_lines
 
 
 class LibraryError(ValueError):
@@ -129,6 +130,7 @@ def _restore_snapshot(conn: sqlite3.Connection, gid: str, config_file: Path) -> 
     rebuild_fts_for_game(conn, gid)
     rebuild_preaggregates(conn, gid)
     rebind_user_anchors(conn, gid)
+    cleanup_stale_game_reader_data(conn, gid)
     config_file.unlink(missing_ok=True)
     return {"restored": True, "counts": counts}
 
@@ -185,6 +187,7 @@ def import_standard_package(
                 wconn = store.for_game(gid)
                 result = import_textpack(wconn, dest)
                 restored = _restore_snapshot(wconn, gid, _config_file(Path(config_dir), gid))
+                prune_orphan_hidden_lines(wconn, True)
                 # 导入文本已在工作库连接上同时写过共享表；先提交释放共享库写锁，
                 # 清理旧的重叠场景再单独执行（失败也不能把用户刚导入的包删掉）。
                 store.commit()
@@ -196,6 +199,7 @@ def import_standard_package(
             else:
                 result = import_textpack(conn, dest)
                 restored = _restore_snapshot(conn, gid, _config_file(Path(config_dir), gid))
+                prune_orphan_hidden_lines(conn, False)
                 cleanup_overlapping_scenes(conn)
         except Exception:
             if work_mode:

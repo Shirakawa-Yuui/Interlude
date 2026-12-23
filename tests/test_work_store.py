@@ -390,6 +390,62 @@ class WorkStoreTests(unittest.TestCase):
         self.assertEqual(client.get("/api/reader/search", params={
             "game_id": "g1", "q": "星光照耀", "search_by": "text",
         }).json()["total"], 1)
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO chapter_progress(game_id,scene_id,line_uid,updated_at) VALUES (?,?,?,?)",
+                ("g2", "t1", "ghost-old-line", "2026-01-01T00:00:00.000Z"),
+            )
+            conn.execute("INSERT OR IGNORE INTO hidden_lines(line_uid) VALUES (?)", ("ghost-old-hidden",))
+            conn.commit()
+        finally:
+            conn.close()
+        from mujian.server.reader_maintenance import cleanup_stale_reader_data
+        store = LibraryStore.open(self.db, self.library)
+        try:
+            removed = cleanup_stale_reader_data(store)
+            store.commit()
+        finally:
+            store.close()
+        self.assertEqual(removed["chapter_progress"], 1)
+        self.assertEqual(removed["hidden_lines"], 1)
+
+    def test_cleanup_removes_stale_progress_and_hidden_refs(self):
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO chapter_progress(game_id,scene_id,line_uid,updated_at) VALUES (?,?,?,?)",
+                ("g2", "t1", "ghost-old-line", "2026-01-01T00:00:00.000Z"),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO reading_progress(game_id,line_uid,updated_at) VALUES (?,?,?)",
+                ("g2", "ghost-old-reading", "2026-01-01T00:00:00.000Z"),
+            )
+            conn.executemany("INSERT OR IGNORE INTO hidden_lines(line_uid) VALUES (?)", [("ghost-old-hidden",), ("L1_aaaaaa",)])
+            conn.commit()
+        finally:
+            conn.close()
+        from mujian.server.reader_maintenance import cleanup_stale_reader_data
+        store = LibraryStore.open(self.db, self.library)
+        try:
+            removed = cleanup_stale_reader_data(store)
+            store.commit()
+        finally:
+            store.close()
+        self.assertEqual(removed["chapter_progress"], 1)
+        self.assertEqual(removed["reading_progress"], 1)
+        self.assertEqual(removed["hidden_lines"], 1)
+        conn = sqlite3.connect(self.db)
+        try:
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM chapter_progress WHERE game_id='g2' AND line_uid='ghost-old-line'"
+            ).fetchone())
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM reading_progress WHERE game_id='g2' AND line_uid='ghost-old-reading'"
+            ).fetchone())
+            self.assertEqual([r[0] for r in conn.execute("SELECT line_uid FROM hidden_lines ORDER BY line_uid")], ["L1_aaaaaa"])
+        finally:
+            conn.close()
 
     def test_analysis_cache_revision_and_chapter_inputs(self):
         url = "/api/analysis?game_id=g1&scope_type=game&buckets=5"

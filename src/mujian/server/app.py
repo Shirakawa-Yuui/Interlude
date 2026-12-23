@@ -104,6 +104,7 @@ from .service import (
 from .store import LibraryStore, SwitchGate
 from .text_edit import TextEditError, line_text_meta, restore_line_text, save_line_text
 from .read_indexes import bump_game_revision
+from .reader_maintenance import cleanup_stale_reader_data
 from .raw_context import load_context as load_line_raw_context
 from .storage_optimize import optimize_library_storage
 from .work_database import (
@@ -390,6 +391,8 @@ def create_app(
             try:
                 mstore = LibraryStore.open(db_file, library_root)
                 try:
+                    startup_info["stale_reader_refs"] = cleanup_stale_reader_data(mstore)
+                    mstore.commit()
                     startup_info["removed_overlapping_scenes"] = cleanup_overlapping_scenes(mstore)
                     startup_info["recolored_characters"] = assign_all_default_colors(mstore.shared)
                     # 释放共享连接上的写事务，再由工作库连接写回目录摘要。
