@@ -350,7 +350,8 @@ app.whenReady().then(async () => {
       if (!isAllowedExternalUrl(repositoryUrl)) repositoryUrl = 'https://github.com/Shirakawa-Yuui/Interlude'
       // 生产包不接受环境变量改写更新清单地址（开发模式仍可用于本地联调）。
       const manifestOverride = app.isPackaged ? '' : (process.env.MUJIAN_UPDATE_MANIFEST_URL || '')
-      const manifestUrl = manifestOverride || `https://github.com/${repository}/releases/latest/download/${updateConfig.manifest_asset || 'latest.json'}`
+      const manifestAsset = updateConfig.manifest_asset || 'latest.json'
+      const manifestUrl = manifestOverride || `https://github.com/${repository}/releases/latest/download/${manifestAsset}`
       // The app's renderer session may hold a stale cache/cookie for GitHub's
       // redirect target. Update checks use a non-persistent session with no
       // cache and omit credentials instead of reusing that state.
@@ -358,6 +359,8 @@ app.whenReady().then(async () => {
       updateService = createUpdateService({
         currentVersion: app.getVersion(),
         manifestUrl,
+        manifestAsset,
+        fallbackApiUrl: manifestOverride ? '' : `https://api.github.com/repos/${repository}/releases/latest`,
         fetchImpl: (url, init) => updateSession.fetch(url, { ...init, cache: 'no-store', credentials: 'omit' }),
       })
     } catch (e) { dbg('update service init failed: ' + (e && e.stack || e)) }

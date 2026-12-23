@@ -36,16 +36,18 @@ function compareVersions(left, right) {
 
 function createUpdateService(options) {
   const { currentVersion, manifestUrl, fetchImpl } = options || {}
+  const fallbackApiUrl = options && options.fallbackApiUrl ? String(options.fallbackApiUrl) : ''
+  const manifestAsset = (options && options.manifestAsset) || 'latest.json'
   if (!currentVersion || !manifestUrl || typeof fetchImpl !== 'function') throw new Error('更新检查配置不完整')
   const current = () => normalizeVersion(currentVersion)
   const retryDelayMs = Number.isFinite(Number(options && options.retryDelayMs)) ? Math.max(0, Number(options.retryDelayMs)) : 250
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-  async function checkUpdate() {
+  async function fetchManifest(fetchUrl) {
     let lastError = null
     const attempts = 3
     for (let attempt = 0; attempt < attempts; attempt += 1) {
-      const target = attempt === 0 ? manifestUrl : retryUrl(manifestUrl, attempt)
+      const target = attempt === 0 ? fetchUrl : retryUrl(fetchUrl, attempt)
       let response
       try {
         response = await fetchImpl(target, {
@@ -85,6 +87,36 @@ function createUpdateService(options) {
       }
     }
     throw lastError || new Error('检查更新失败：未知错误')
+  }
+
+  async function fallbackManifest() {
+    const response = await fetchImpl(fallbackApiUrl, {
+      redirect: 'follow',
+      headers: { Accept: 'application/vnd.github+json', 'Cache-Control': 'no-cache' },
+    })
+    if (!response || !response.ok) throw new Error(`备用接口 HTTP ${response ? response.status : '?'}`)
+    let release
+    try { release = await response.json() } catch { throw new Error('备用接口不是有效的 JSON') }
+    const asset = Array.isArray(release && release.assets)
+      ? release.assets.find((candidate) => candidate && candidate.name === manifestAsset && candidate.browser_download_url)
+      : null
+    if (!asset) throw new Error(`备用接口未找到 ${manifestAsset}`)
+    return fetchManifest(String(asset.browser_download_url))
+  }
+
+  async function checkUpdate() {
+    let primaryError
+    try {
+      return await fetchManifest(manifestUrl)
+    } catch (err) {
+      primaryError = err
+    }
+    if (!fallbackApiUrl) throw primaryError
+    try {
+      return await fallbackManifest()
+    } catch (fallbackError) {
+      throw new Error(`${primaryError.message}；备用接口也失败：${fallbackError.message}`)
+    }
   }
 
   return { checkUpdate }

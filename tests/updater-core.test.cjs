@@ -73,6 +73,42 @@ async function main() {
   await assert.rejects(() => stillBad.checkUpdate(), /HTTP 400/)
   assert.equal(failedCalls, 3)
 
+  const apiUrl = 'https://api.github.com/repos/test/interlude/releases/latest'
+  const assetUrl = 'https://github.com/test/interlude/releases/download/v1.0.2/latest.json'
+  let fallbackCalls = []
+  const withFallback = createUpdateService({
+    currentVersion: '1.0.1',
+    manifestUrl,
+    fallbackApiUrl: apiUrl,
+    manifestAsset: 'latest.json',
+    retryDelayMs: 0,
+    fetchImpl: async (url) => {
+      fallbackCalls.push(String(url))
+      if (String(url) === apiUrl) {
+        return { ok: true, status: 200, json: async () => ({ assets: [{ name: 'latest.json', browser_download_url: assetUrl }] }) }
+      }
+      if (String(url) === assetUrl) return { ok: true, status: 200, json: async () => manifest }
+      return { ok: false, status: 400, text: async () => '<html>Bad Request</html>' }
+    },
+  })
+  const fallbackResult = await withFallback.checkUpdate()
+  assert.equal(fallbackResult.available, true)
+  assert.equal(fallbackCalls.length, 5)
+  assert.equal(fallbackCalls[3], apiUrl)
+  assert.equal(fallbackCalls[4], assetUrl)
+
+  const bothBad = createUpdateService({
+    currentVersion: '1.0.1',
+    manifestUrl,
+    fallbackApiUrl: apiUrl,
+    retryDelayMs: 0,
+    fetchImpl: async (url) => {
+      if (String(url) === apiUrl) return { ok: false, status: 503, text: async () => 'unavailable' }
+      return { ok: false, status: 400, text: async () => '<html>Bad Request</html>' }
+    },
+  })
+  await assert.rejects(() => bothBad.checkUpdate(), /备用接口也失败/)
+
   console.log('updater-core check-only tests: OK')
 }
 
