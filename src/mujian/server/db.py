@@ -152,8 +152,7 @@ CREATE TABLE IF NOT EXISTS lines (
     chapter_title TEXT,
     anchor_status TEXT NOT NULL DEFAULT 'new',
     overridden INTEGER NOT NULL DEFAULT 0,
-    override_note TEXT,
-    created_at TEXT NOT NULL
+    override_note TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_lines_game_gidx ON lines(game_id, gidx);
 CREATE INDEX IF NOT EXISTS idx_lines_scene ON lines(scene_id, gidx);

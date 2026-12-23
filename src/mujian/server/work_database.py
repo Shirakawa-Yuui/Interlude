@@ -71,14 +71,13 @@ CREATE TABLE IF NOT EXISTS lines (
     chapter_title TEXT,
     anchor_status TEXT NOT NULL DEFAULT 'new',
     overridden INTEGER NOT NULL DEFAULT 0,
-    override_note TEXT,
-    created_at TEXT NOT NULL
+    override_note TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_lines_game_gidx ON lines(game_id, gidx);
+CREATE INDEX IF NOT EXISTS idx_lines_game_gidx ON lines(gidx);
 CREATE INDEX IF NOT EXISTS idx_lines_scene ON lines(scene_id, gidx);
 CREATE INDEX IF NOT EXISTS idx_lines_route ON lines(route_id, gidx);
-CREATE INDEX IF NOT EXISTS idx_lines_speaker ON lines(game_id, speaker_id, gidx);
-CREATE INDEX IF NOT EXISTS idx_lines_review ON lines(game_id, needs_review, gidx);
+CREATE INDEX IF NOT EXISTS idx_lines_speaker ON lines(speaker_id, gidx);
+CREATE INDEX IF NOT EXISTS idx_lines_review ON lines(needs_review, gidx);
 
 -- 中文采用 trigram；不足 3 字的查询在查询层回退到参数化 LIKE。
 CREATE VIRTUAL TABLE IF NOT EXISTS lines_fts USING fts5(
@@ -281,6 +280,10 @@ def _copy_game(global_db: Path, game_id: str, target: Path) -> Dict[str, Any]:
         for table in ("lines", "speaker_stats", "timeline_buckets"):
             cols = _columns(conn, "main", table)
             legacy_cols = _columns(conn, "legacy", table)
+            if table == "lines":
+                # v1.1.7 drops the unused per-line created_at; older v1 shared
+                # databases still have it and must remain migratable.
+                legacy_cols = [c for c in legacy_cols if c != "created_at"]
             if cols != legacy_cols:
                 raise ValueError(f"工作库 {table} 列结构已与共享库不一致，请更新迁移代码")
             conn.execute(

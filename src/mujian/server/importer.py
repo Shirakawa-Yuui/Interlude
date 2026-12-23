@@ -497,8 +497,8 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
           (line_uid, game_id, route_id, scene_id, order_in_scene, order_in_file, gidx, speaker_id, raw_speaker,
            text, raw_text, ruby, char_count, sentence_count, kind, confidence, source_rule, source_path,
            episode_index, source_line_start, source_line_end, needs_review, review_reasons, removed_tags,
-           chapter_title, raw_context, anchor_status, created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           chapter_title, raw_context, anchor_status)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     """
     if work_mode:
         from .raw_context import save_context_sources
@@ -519,7 +519,7 @@ def import_textpack(conn: sqlite3.Connection, package_dir: Path | str) -> Dict[s
                 json.dumps(line.get("review_reasons") or [], ensure_ascii=False),
                 json.dumps(line.get("removed_tags") or [], ensure_ascii=False), line.get("chapter_title"),
                 "[]" if work_mode else json.dumps(line.get("raw_context") or [], ensure_ascii=False),
-                line.get("anchor_status") or "new", now,
+                line.get("anchor_status") or "new",
             ),
         )
     applied_overrides = _apply_overrides(conn, game_id)

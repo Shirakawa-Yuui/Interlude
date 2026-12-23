@@ -133,6 +133,21 @@ def _optimize_fts(conn: sqlite3.Connection) -> None:
         pass
 
 
+def _compact_lines_table(conn: sqlite3.Connection, *, work_db: bool) -> None:
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(lines)")}
+    if "created_at" in columns:
+        conn.execute("ALTER TABLE lines DROP COLUMN created_at")
+    if work_db:
+        # Each work database belongs to exactly one game, so the game_id prefix
+        # in these three indexes is redundant. Keep scene/route indexes as-is.
+        conn.execute("DROP INDEX IF EXISTS idx_lines_game_gidx")
+        conn.execute("DROP INDEX IF EXISTS idx_lines_speaker")
+        conn.execute("DROP INDEX IF EXISTS idx_lines_review")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_lines_game_gidx ON lines(gidx)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_lines_speaker ON lines(speaker_id, gidx)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_lines_review ON lines(needs_review, gidx)")
+
+
 def _compact_line_directory(shared: sqlite3.Connection) -> None:
     row = shared.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='line_directory'"
@@ -158,6 +173,7 @@ def compact_library_storage(store: LibraryStore) -> Dict[str, Any]:
     shared = store.shared
     _optimize_fts(shared)
     _compact_line_directory(shared)
+    _compact_lines_table(shared, work_db=False)
     # The cache format moved to zlib (CACHE_VERSION v4z); old v3 JSON rows are dead weight.
     shared.execute("DELETE FROM analysis_cache")
     store.commit()
@@ -170,6 +186,7 @@ def compact_library_storage(store: LibraryStore) -> Dict[str, Any]:
         except WorkDatabaseUnavailable:
             continue
         _optimize_fts(conn)
+        _compact_lines_table(conn, work_db=True)
         conn.execute("DELETE FROM analysis_cache")
         store.commit()
         games += 1

@@ -28,9 +28,9 @@ class WorkDatabaseTests(unittest.TestCase):
                 ("g_work", str(base / "library" / "g_work"), "独立库测试", "work", str(base / "library" / "g_work"), now, now, now, "{}"),
             )
             conn.execute(
-                "INSERT INTO lines(line_uid,game_id,route_id,scene_id,order_in_scene,order_in_file,gidx,speaker_id,text,raw_text,kind,source_rule,source_path,needs_review,review_reasons,removed_tags,anchor_status,created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                ("L1_abcdef", "g_work", "r1", "s1", 0, 0, 0, "c1", "测试台词文本", "测试台词文本", "narration", "", "a.txt", 0, "[]", "[]", "new", now),
+                "INSERT INTO lines(line_uid,game_id,route_id,scene_id,order_in_scene,order_in_file,gidx,speaker_id,text,raw_text,kind,source_rule,source_path,needs_review,review_reasons,removed_tags,anchor_status) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("L1_abcdef", "g_work", "r1", "s1", 0, 0, 0, "c1", "测试台词文本", "测试台词文本", "narration", "", "a.txt", 0, "[]", "[]", "new"),
             )
             conn.execute("INSERT INTO lines_fts(rowid,text,speaker_search) VALUES (last_insert_rowid(),?,?)", ("测试台词文本", ""))
             conn.execute("INSERT INTO line_overrides(line_uid,game_id,speaker_id,note,updated_at) VALUES (?,?,?,?,?)", ("L1_abcdef", "g_work", "c1", "", now))

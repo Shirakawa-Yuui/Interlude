@@ -12,6 +12,9 @@
 - 清空旧版 `v3` 分析缓存；`CACHE_VERSION = v4z` 开始用 zlib 压缩 `analysis_cache.payload`。
 - `line_directory` 改为 `WITHOUT ROWID`，删除 `idx_line_directory_game` 二级索引；
   按 `line_uid` 的行归属查询不变，按作品清理目录时扫描该表。
+- 删除未使用的 `lines.created_at` 列（约每行 24 字节）；旧 v1 共享库迁移、工作库回退均兼容此差异。
+- 每个工作库是单作品库，`idx_lines_game_gidx` / `idx_lines_speaker` / `idx_lines_review`
+  去掉冗余的 `game_id` 前缀后重建。`scene`、`route` 索引保留。
 - 最后对各工作库和共享库 `VACUUM`。维护只跑一次，期间可能占用磁盘和后台时间。
 
 ## 布局
