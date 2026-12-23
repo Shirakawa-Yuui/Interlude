@@ -285,6 +285,11 @@ class V12Tests(unittest.TestCase):
         self.assertNotIn("e.key === 'ArrowDown' || e.key === ']'", reader)
         self.assertIn("el.scrollTop += e.key === 'ArrowDown' ? step : -step", reader)
 
+    def test_analysis_resets_character_when_game_changes(self):
+        analysis = (ROOT / "frontend" / "src" / "components" / "workspace" / "AnalysisPane.vue").read_text(encoding="utf-8")
+        self.assertIn("watch(() => props.gameId, () => {", analysis)
+        self.assertIn("if (!visibleSpeakers.value.some((s) => s.character_id === selectedId.value))", analysis)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

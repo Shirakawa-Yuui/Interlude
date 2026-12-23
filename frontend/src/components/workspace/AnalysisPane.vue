@@ -61,7 +61,9 @@ function firstLast(arr: number[]) {
 function syncState() {
   if (!data.value) return
   for (const s of data.value.speakers) if (s.is_special && !(s.character_id in specialVisible)) specialVisible[s.character_id] = false
-  if (!focus.value) selectedId.value = visibleSpeakers.value[0]?.character_id || ''
+  if (!visibleSpeakers.value.some((s) => s.character_id === selectedId.value)) {
+    selectedId.value = visibleSpeakers.value[0]?.character_id || ''
+  }
 }
 async function load() {
   if (!props.gameId) return
@@ -240,6 +242,11 @@ function openRangeLine(line: LineData) { rangeLines.value = null; emit('open-lin
 function retry() { load() }
 
 watch(() => [props.gameId, props.scopeType, props.scopeId] as const, () => { load() })
+watch(() => props.gameId, () => {
+  selectedId.value = ''
+  for (const key of Object.keys(specialVisible)) delete specialVisible[key]
+  rangeLines.value = null
+})
 watch(() => buckets.value, () => { load() })
 watch([metric, mode, slideMode, focus, () => ({ ...specialVisible })], async () => { await nextTick(); renderChart() }, { deep: true })
 watch(() => [appState.theme, appState.lightAccent, appState.darkAccent, appState.nightColor], async () => { await nextTick(); renderChart() })
